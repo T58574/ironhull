@@ -1,7 +1,13 @@
+mod audio;
+mod settings;
+mod shell_view;
+mod textures;
+
 use std::collections::HashMap;
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
 use std::path::PathBuf;
 
+use bevy::audio::{AudioSink, AudioSource};
 use bevy::input::mouse::{AccumulatedMouseMotion, AccumulatedMouseScroll};
 use bevy::prelude::*;
 use bevy::window::{CursorGrabMode, CursorOptions};
@@ -9,6 +15,16 @@ use bevy_egui::{EguiContexts, EguiPlugin, EguiPrimaryContextPass, egui};
 use tank_core::{
     ControlInput, ObstacleKind, PenetrationOutcome, PenetratorMaterial, ProvingGround,
     ShellBlueprint, ShellType, ShotReport, TankBlueprint, TankSimulation, sim::FIXED_DT,
+};
+
+use crate::audio::{
+    EngineAudioMarker, SoundBank, create_sound_bank, play_one_shot, spawn_engine_loop,
+    update_engine_audio,
+};
+use crate::settings::{GameSettings, MenuAction, draw_settings_menu};
+use crate::shell_view::draw_shell_cutaway;
+use crate::textures::{
+    CamoPattern, generate_armor_texture, generate_concrete_texture, generate_ground_texture,
 };
 
 fn main() {
@@ -27,13 +43,14 @@ fn main() {
         .add_systems(
             Update,
             (
-                handle_cursor_mode,
+                handle_mode_and_settings,
                 handle_rebuild_requests,
                 update_camera_and_aim,
                 step_simulation,
                 sync_tank_visuals,
                 sync_projectiles_and_effects,
                 project_reticles,
+                sync_audio_and_graphics,
             )
                 .chain(),
         )
@@ -45,6 +62,9 @@ fn main() {
 struct SimResource {
     sim: TankSimulation,
     accumulator: f32,
+    smooth_throttle: f32,
+    smooth_steer: f32,
+    dust_timer: f32,
     last_report: Option<ShotReport>,
     hit_cam_timer: f32,
     hit_cam_elapsed: f32,
@@ -53,11 +73,9 @@ struct SimResource {
     ricochets: u32,
     lrf_distance: Option<f32>,
     lrf_target: Option<String>,
-    /// World point the user's independent aim circle is pointing at.
+    smoothed_aim_dist: f32,
     aim_world_point: Option<Vec3>,
-    /// Screen position of the independent War Thunder mouse-aim circle.
     aim_screen_pos: Option<Vec2>,
-    /// Screen position of where the physical gun barrel is pointing.
     gun_screen_pos: Option<Vec2>,
     suppress_fire_frame: bool,
 }
@@ -65,7 +83,7 @@ struct SimResource {
 #[derive(Resource)]
 struct BuilderState {
     draft: TankBlueprint,
-    show_builder: bool,
+    open: bool,
     pending_rebuild: Option<RebuildAction>,
     saved_files: Vec<String>,
     status_msg: Option<String>,
@@ -79,10 +97,13 @@ enum RebuildAction {
 
 #[derive(Resource)]
 struct CameraRig {
-    /// Independent mouse-aim direction (moves immediately with mouse).
+    /// Raw mouse target angles before smoothing.
+    raw_aim_yaw: f32,
+    raw_aim_pitch: f32,
+    /// Smoothed independent mouse-aim angles.
     aim_yaw: f32,
     aim_pitch: f32,
-    /// Camera orbit direction (smoothly lags behind aim_yaw/aim_pitch, or moves freely on C).
+    /// Camera orbit angles (lag smoothly behind aim or orbit freely on C).
     cam_yaw: f32,
     cam_pitch: f32,
     distance: f32,
@@ -106,6 +127,9 @@ struct SharedAssets {
     tracer_mat: Handle<StandardMaterial>,
     muzzle_flash_mesh: Handle<Mesh>,
     muzzle_flash_mat: Handle<StandardMaterial>,
+    smoke_mesh: Handle<Mesh>,
+    smoke_mat: Handle<StandardMaterial>,
+    dust_mat: Handle<StandardMaterial>,
     impact_mesh: Handle<Mesh>,
     impact_pen_mat: Handle<StandardMaterial>,
     impact_ricochet_mat: Handle<StandardMaterial>,
@@ -147,49 +171,74 @@ struct TimedEffectVisual {
     ttl: f32,
     max_ttl: f32,
     shrink: bool,
+    velocity: Vec3,
+    expand_rate: f32,
 }
+
+#[derive(Component)]
+struct SunLightMarker;
 
 fn setup_scene(
     mut commands: Commands,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
+    mut images: ResMut<Assets<Image>>,
+    mut audio_assets: ResMut<Assets<AudioSource>>,
 ) {
+    let settings = GameSettings::default();
     let blueprint = TankBlueprint::modern_mbt();
     let ground = ProvingGround::standard();
     let sim = TankSimulation::new(blueprint.clone(), ground.clone());
 
+    // Procedural sound bank + engine diesel loop
+    let sound_bank = create_sound_bank(&mut audio_assets);
+    spawn_engine_loop(
+        &mut commands,
+        &sound_bank,
+        settings.master_volume * settings.engine_volume * 0.4,
+    );
+
+    // Lighting
     commands.insert_resource(GlobalAmbientLight {
         color: Color::srgb(0.84, 0.88, 0.94),
-        brightness: 340.0,
+        brightness: 350.0,
         ..default()
     });
 
     commands.spawn((
+        SunLightMarker,
         DirectionalLight {
             illuminance: 22_000.0,
-            shadow_maps_enabled: true,
+            shadow_maps_enabled: settings.shadows_enabled,
             ..default()
         },
         Transform::from_xyz(35.0, 55.0, 30.0).looking_at(Vec3::ZERO, Vec3::Y),
     ));
 
+    // Procedural PBR textures
+    let armor_tex = generate_armor_texture(&mut images, settings.camo);
+    let ground_tex = generate_ground_texture(&mut images);
+    let concrete_tex = generate_concrete_texture(&mut images);
+
     let shared = SharedAssets {
         hull_mat: materials.add(StandardMaterial {
-            base_color: Color::srgb(0.27, 0.32, 0.24),
-            metallic: 0.25,
-            perceptual_roughness: 0.68,
+            base_color: Color::WHITE,
+            base_color_texture: Some(armor_tex.clone()),
+            metallic: 0.28,
+            perceptual_roughness: 0.64,
             ..default()
         }),
         turret_mat: materials.add(StandardMaterial {
-            base_color: Color::srgb(0.24, 0.29, 0.21),
-            metallic: 0.30,
-            perceptual_roughness: 0.62,
+            base_color: Color::srgb(0.94, 0.94, 0.94),
+            base_color_texture: Some(armor_tex),
+            metallic: 0.32,
+            perceptual_roughness: 0.60,
             ..default()
         }),
         barrel_mat: materials.add(StandardMaterial {
-            base_color: Color::srgb(0.16, 0.18, 0.16),
-            metallic: 0.55,
-            perceptual_roughness: 0.45,
+            base_color: Color::srgb(0.18, 0.20, 0.18),
+            metallic: 0.60,
+            perceptual_roughness: 0.42,
             ..default()
         }),
         wheel_mat: materials.add(StandardMaterial {
@@ -199,27 +248,40 @@ fn setup_scene(
             ..default()
         }),
         wheel_hub_mat: materials.add(StandardMaterial {
-            base_color: Color::srgb(0.38, 0.41, 0.34),
-            metallic: 0.40,
-            perceptual_roughness: 0.52,
+            base_color: Color::srgb(0.36, 0.40, 0.32),
+            metallic: 0.42,
+            perceptual_roughness: 0.50,
             ..default()
         }),
         track_mat: materials.add(StandardMaterial {
             base_color: Color::srgb(0.09, 0.09, 0.10),
-            metallic: 0.45,
-            perceptual_roughness: 0.78,
+            metallic: 0.48,
+            perceptual_roughness: 0.76,
             ..default()
         }),
-        tracer_mesh: meshes.add(Capsule3d::new(0.045, 0.95)),
+        tracer_mesh: meshes.add(Capsule3d::new(0.045, 1.05)),
         tracer_mat: materials.add(StandardMaterial {
             base_color: Color::srgb(1.0, 0.85, 0.45),
-            emissive: LinearRgba::new(14.0, 7.5, 1.8, 1.0),
+            emissive: LinearRgba::new(15.0, 8.0, 1.8, 1.0),
             ..default()
         }),
-        muzzle_flash_mesh: meshes.add(Sphere::new(0.38)),
+        muzzle_flash_mesh: meshes.add(Sphere::new(0.42)),
         muzzle_flash_mat: materials.add(StandardMaterial {
             base_color: Color::srgb(1.0, 0.80, 0.35),
-            emissive: LinearRgba::new(18.0, 10.0, 2.2, 1.0),
+            emissive: LinearRgba::new(20.0, 11.0, 2.5, 1.0),
+            ..default()
+        }),
+        smoke_mesh: meshes.add(Sphere::new(0.35)),
+        smoke_mat: materials.add(StandardMaterial {
+            base_color: Color::srgba(0.68, 0.67, 0.64, 0.42),
+            alpha_mode: AlphaMode::Blend,
+            perceptual_roughness: 0.98,
+            ..default()
+        }),
+        dust_mat: materials.add(StandardMaterial {
+            base_color: Color::srgba(0.58, 0.54, 0.44, 0.34),
+            alpha_mode: AlphaMode::Blend,
+            perceptual_roughness: 0.98,
             ..default()
         }),
         impact_mesh: meshes.add(Sphere::new(0.15)),
@@ -246,36 +308,42 @@ fn setup_scene(
         }),
     };
 
+    // Proving ground PBR materials
     let ground_mat = materials.add(StandardMaterial {
-        base_color: Color::srgb(0.38, 0.39, 0.33),
-        perceptual_roughness: 0.96,
+        base_color: Color::WHITE,
+        base_color_texture: Some(ground_tex),
+        uv_transform: bevy::math::Affine2::from_scale(Vec2::splat(36.0)),
+        perceptual_roughness: 0.95,
         ..default()
     });
     let ramp_mat = materials.add(StandardMaterial {
-        base_color: Color::srgb(0.54, 0.55, 0.53),
+        base_color: Color::WHITE,
+        base_color_texture: Some(concrete_tex.clone()),
+        uv_transform: bevy::math::Affine2::from_scale(Vec2::splat(3.0)),
         perceptual_roughness: 0.88,
         ..default()
     });
     let bump_mat = materials.add(StandardMaterial {
-        base_color: Color::srgb(0.46, 0.43, 0.37),
+        base_color: Color::srgb(0.82, 0.78, 0.70),
+        base_color_texture: Some(concrete_tex),
         perceptual_roughness: 0.92,
         ..default()
     });
     let target_rha_mat = materials.add(StandardMaterial {
         base_color: Color::srgb(0.56, 0.24, 0.20),
-        metallic: 0.55,
-        perceptual_roughness: 0.48,
+        metallic: 0.58,
+        perceptual_roughness: 0.45,
         ..default()
     });
     let target_comp_mat = materials.add(StandardMaterial {
         base_color: Color::srgb(0.58, 0.42, 0.22),
-        metallic: 0.50,
-        perceptual_roughness: 0.45,
+        metallic: 0.52,
+        perceptual_roughness: 0.44,
         ..default()
     });
     let target_era_mat = materials.add(StandardMaterial {
         base_color: Color::srgb(0.36, 0.34, 0.44),
-        metallic: 0.55,
+        metallic: 0.56,
         perceptual_roughness: 0.42,
         ..default()
     });
@@ -303,32 +371,11 @@ fn setup_scene(
         ));
     }
 
-    let grid_mat = materials.add(StandardMaterial {
-        base_color: Color::srgb(0.33, 0.34, 0.29),
-        perceptual_roughness: 0.98,
-        ..default()
-    });
-    let strip_x_mesh = meshes.add(Cuboid::new(320.0, 0.01, 0.14));
-    let strip_z_mesh = meshes.add(Cuboid::new(0.14, 0.01, 320.0));
-    for i in -15..=15 {
-        let offset = i as f32 * 10.0;
-        commands.spawn((
-            Mesh3d(strip_x_mesh.clone()),
-            MeshMaterial3d(grid_mat.clone()),
-            Transform::from_xyz(0.0, 0.006, offset),
-        ));
-        commands.spawn((
-            Mesh3d(strip_z_mesh.clone()),
-            MeshMaterial3d(grid_mat.clone()),
-            Transform::from_xyz(offset, 0.006, 0.0),
-        ));
-    }
-
     spawn_tank_visuals(&mut commands, &mut meshes, &shared, &sim);
 
-    // War Thunder third-person framing: closer & higher over the engine deck so the tank sits in
-    // the lower portion of the viewport and the aim circle floats cleanly above the turret.
     let rig = CameraRig {
+        raw_aim_yaw: 0.0,
+        raw_aim_pitch: 0.02,
         aim_yaw: 0.0,
         aim_pitch: 0.02,
         cam_yaw: 0.0,
@@ -344,18 +391,20 @@ fn setup_scene(
     commands.spawn((
         Camera3d::default(),
         Projection::Perspective(PerspectiveProjection {
-            fov: 60.0_f32.to_radians(),
+            fov: settings.fov_deg.to_radians(),
             ..default()
         }),
         Transform::from_xyz(0.0, 4.1, 8.2).looking_at(rig.focus, Vec3::Y),
     ));
 
     let saved_files = list_saved_blueprints();
+    commands.insert_resource(sound_bank);
+    commands.insert_resource(settings);
     commands.insert_resource(shared);
     commands.insert_resource(rig);
     commands.insert_resource(BuilderState {
         draft: blueprint,
-        show_builder: true,
+        open: true,
         pending_rebuild: None,
         saved_files,
         status_msg: None,
@@ -363,6 +412,9 @@ fn setup_scene(
     commands.insert_resource(SimResource {
         sim,
         accumulator: 0.0,
+        smooth_throttle: 0.0,
+        smooth_steer: 0.0,
+        dust_timer: 0.0,
         last_report: None,
         hit_cam_timer: 0.0,
         hit_cam_elapsed: 0.0,
@@ -371,6 +423,7 @@ fn setup_scene(
         ricochets: 0,
         lrf_distance: None,
         lrf_target: None,
+        smoothed_aim_dist: 120.0,
         aim_world_point: None,
         aim_screen_pos: None,
         gun_screen_pos: None,
@@ -378,12 +431,14 @@ fn setup_scene(
     });
 }
 
-fn handle_cursor_mode(
+fn handle_mode_and_settings(
     keys: Res<ButtonInput<KeyCode>>,
     mouse_buttons: Res<ButtonInput<MouseButton>>,
     mut contexts: EguiContexts,
     mut rig: ResMut<CameraRig>,
     mut sim_res: ResMut<SimResource>,
+    mut settings: ResMut<GameSettings>,
+    mut builder: ResMut<BuilderState>,
     mut cursor_options: Single<&mut CursorOptions>,
 ) {
     sim_res.suppress_fire_frame = false;
@@ -397,16 +452,52 @@ fn handle_cursor_mode(
         .map(|ctx| ctx.egui_wants_keyboard_input())
         .unwrap_or(false);
 
-    if rig.cursor_locked
-        && (keys.just_pressed(KeyCode::Escape) || keys.just_pressed(KeyCode::AltLeft))
-    {
+    // Esc toggles Settings & Pause menu
+    if keys.just_pressed(KeyCode::Escape) {
+        settings.menu_open = !settings.menu_open;
+        if settings.menu_open {
+            rig.cursor_locked = false;
+            cursor_options.grab_mode = CursorGrabMode::None;
+            cursor_options.visible = true;
+        } else if !builder.open {
+            rig.cursor_locked = true;
+            cursor_options.grab_mode = CursorGrabMode::Locked;
+            cursor_options.visible = false;
+        }
+        return;
+    }
+
+    // Tab toggles Tank & Shell Builder
+    if !ui_wants_keyboard && keys.just_pressed(KeyCode::Tab) {
+        builder.open = !builder.open;
+        if builder.open {
+            settings.menu_open = false;
+            rig.cursor_locked = false;
+            cursor_options.grab_mode = CursorGrabMode::None;
+            cursor_options.visible = true;
+        } else {
+            rig.cursor_locked = true;
+            cursor_options.grab_mode = CursorGrabMode::Locked;
+            cursor_options.visible = false;
+        }
+        return;
+    }
+
+    // Alt releases cursor without opening pause menu
+    if rig.cursor_locked && keys.just_pressed(KeyCode::AltLeft) {
         rig.cursor_locked = false;
         cursor_options.grab_mode = CursorGrabMode::None;
         cursor_options.visible = true;
         return;
     }
 
-    if !rig.cursor_locked && !ui_wants_pointer && mouse_buttons.just_pressed(MouseButton::Left) {
+    // Clicking on 3D view when menu is closed locks cursor for War Thunder aiming
+    if !rig.cursor_locked
+        && !settings.menu_open
+        && !ui_wants_pointer
+        && mouse_buttons.just_pressed(MouseButton::Left)
+    {
+        builder.open = false;
         rig.cursor_locked = true;
         cursor_options.grab_mode = CursorGrabMode::Locked;
         cursor_options.visible = false;
@@ -414,12 +505,13 @@ fn handle_cursor_mode(
         return;
     }
 
-    if !ui_wants_keyboard
+    // Shift or V toggles optical ring sight
+    if !settings.menu_open
+        && !ui_wants_keyboard
         && (keys.just_pressed(KeyCode::ShiftLeft) || keys.just_pressed(KeyCode::KeyV))
     {
         rig.sniper_mode = !rig.sniper_mode;
         if rig.sniper_mode {
-            // Snap optical sight to current aim direction
             rig.cam_yaw = rig.aim_yaw;
             rig.cam_pitch = rig.aim_pitch;
         }
@@ -447,13 +539,18 @@ fn spawn_tank_visuals(
     let end_z = bp.hull_length * 0.45;
     let end_y = -bp.hull_height * 0.28;
 
+    let (hull_pos, hull_rot) = sim.hull_pose();
     commands
         .spawn((
             TankVisualRoot,
             HullVisual,
             Mesh3d(hull_mesh),
             MeshMaterial3d(shared.hull_mat.clone()),
-            Transform::default(),
+            Transform {
+                translation: to_bevy_vec(hull_pos),
+                rotation: to_bevy_quat(hull_rot),
+                ..default()
+            },
         ))
         .with_children(|parent| {
             parent.spawn((
@@ -483,6 +580,7 @@ fn spawn_tank_visuals(
             }
         });
 
+    let (turret_pos, turret_rot) = sim.turret_pose();
     let turret_mesh = meshes.add(Cuboid::new(
         bp.turret_width,
         bp.turret_height,
@@ -495,7 +593,11 @@ fn spawn_tank_visuals(
             TurretVisual,
             Mesh3d(turret_mesh),
             MeshMaterial3d(shared.turret_mat.clone()),
-            Transform::default(),
+            Transform {
+                translation: to_bevy_vec(turret_pos),
+                rotation: to_bevy_quat(turret_rot),
+                ..default()
+            },
         ))
         .with_children(|parent| {
             parent.spawn((
@@ -509,6 +611,7 @@ fn spawn_tank_visuals(
             ));
         });
 
+    let (pivot_pos, gun_rot) = sim.gun_pivot_pose();
     let barrel_radius = (bp.gun_caliber_mm / 1000.0 * 0.65).clamp(0.045, 0.14);
     let barrel_mesh = meshes.add(Cylinder::new(barrel_radius, bp.barrel_length));
     let fume_extractor_mesh =
@@ -517,7 +620,11 @@ fn spawn_tank_visuals(
         .spawn((
             TankVisualRoot,
             BarrelVisual,
-            Transform::default(),
+            Transform {
+                translation: to_bevy_vec(pivot_pos),
+                rotation: to_bevy_quat(gun_rot),
+                ..default()
+            },
             Visibility::default(),
         ))
         .with_children(|parent| {
@@ -542,12 +649,12 @@ fn spawn_tank_visuals(
         bp.wheel_radius * 0.22,
     ));
 
-    for i in 0..sim.wheels.len() {
+    for (i, w) in sim.wheels.iter().enumerate() {
         commands
             .spawn((
                 TankVisualRoot,
                 WheelVisual { index: i },
-                Transform::default(),
+                Transform::from_translation(to_bevy_vec(w.world_center)),
                 Visibility::default(),
             ))
             .with_children(|parent| {
@@ -621,10 +728,15 @@ fn update_camera_and_aim(
     mouse_motion: Res<AccumulatedMouseMotion>,
     mouse_scroll: Res<AccumulatedMouseScroll>,
     mut contexts: EguiContexts,
+    settings: Res<GameSettings>,
     mut sim_res: ResMut<SimResource>,
     mut rig: ResMut<CameraRig>,
     mut cam_q: Query<(&mut Transform, &mut Projection), With<Camera3d>>,
 ) {
+    if settings.menu_open {
+        return;
+    }
+
     let ui_wants_pointer = contexts
         .ctx_mut()
         .map(|ctx| ctx.egui_wants_pointer_input())
@@ -642,37 +754,41 @@ fn update_camera_and_aim(
         rig.cursor_locked || (!ui_wants_pointer && mouse_buttons.pressed(MouseButton::Right));
 
     if look_active {
-        let sens = if rig.sniper_mode {
-            0.0022 * (rig.sniper_fov_deg / 15.0)
+        let base_sens = if rig.sniper_mode {
+            0.0032 * settings.mouse_sensitivity_optic * (rig.sniper_fov_deg / 15.0)
         } else if rig.tp_zoom_active {
-            0.0024
+            0.0026 * settings.mouse_sensitivity_tp
         } else {
-            0.0036
+            0.0044 * settings.mouse_sensitivity_tp
         };
-        let dx = -mouse_motion.delta.x * sens;
-        let dy = mouse_motion.delta.y * sens;
+        let y_sign = if settings.invert_y { -1.0 } else { 1.0 };
+        let dx = -mouse_motion.delta.x * base_sens;
+        let dy = mouse_motion.delta.y * base_sens * y_sign;
 
         if free_look {
-            // Holding C orbits the camera freely around the tank while leaving aim_yaw/aim_pitch locked!
             rig.cam_yaw = wrap_angle(rig.cam_yaw + dx);
             rig.cam_pitch = (rig.cam_pitch + dy).clamp(-0.08, 1.15);
         } else {
-            // War Thunder mouse-aim: the aim circle moves IMMEDIATELY with the mouse!
-            rig.aim_yaw = wrap_angle(rig.aim_yaw + dx);
+            rig.raw_aim_yaw = wrap_angle(rig.raw_aim_yaw + dx);
             let aim_min = if rig.sniper_mode { -0.32 } else { -0.22 };
             let aim_max = if rig.sniper_mode { 0.25 } else { 0.42 };
-            rig.aim_pitch = (rig.aim_pitch + dy).clamp(aim_min, aim_max);
+            rig.raw_aim_pitch = (rig.raw_aim_pitch + dy).clamp(aim_min, aim_max);
         }
     }
+
+    // Smooth low-pass filter on mouse aim so tiny pixel ticks never jitter the gun
+    let smooth_speed = 6.0 + (1.0 - settings.mouse_smoothing.clamp(0.0, 0.95)) * 45.0;
+    let aim_k = (1.0 - (-smooth_speed * dt).exp()).clamp(0.0, 1.0);
+    rig.aim_yaw = wrap_angle(rig.aim_yaw + wrap_angle(rig.raw_aim_yaw - rig.aim_yaw) * aim_k);
+    rig.aim_pitch += (rig.raw_aim_pitch - rig.aim_pitch) * aim_k;
 
     // Camera smoothly follows the independent aim circle when not holding C
     if !free_look {
         let yaw_diff = wrap_angle(rig.aim_yaw - rig.cam_yaw);
-        let follow_rate = if rig.sniper_mode { 22.0 } else { 7.5 };
+        let follow_rate = if rig.sniper_mode { 18.0 } else { 6.5 };
         let k = (1.0 - (-follow_rate * dt).exp()).clamp(0.0, 1.0);
         rig.cam_yaw = wrap_angle(rig.cam_yaw + yaw_diff * k);
 
-        // In 3rd person, camera stays slightly elevated above the aim angle for clear over-turret view
         let target_cam_pitch = if rig.sniper_mode {
             rig.aim_pitch
         } else {
@@ -681,7 +797,6 @@ fn update_camera_and_aim(
         rig.cam_pitch += (target_cam_pitch - rig.cam_pitch) * k;
     }
 
-    // RMB zoom when cursor is locked
     if rig.cursor_locked {
         if rig.sniper_mode {
             if mouse_buttons.just_pressed(MouseButton::Right) {
@@ -703,16 +818,20 @@ fn update_camera_and_aim(
         }
     }
 
-    // Compute world aim point from independent (aim_yaw, aim_pitch)
+    // Compute world aim point with smoothed range so target-to-sky transitions never jerk the barrel
     let (turret_pos, _) = sim_res.sim.turret_pose();
     let aim_rot = Quat::from_euler(EulerRot::YXZ, rig.aim_yaw, -rig.aim_pitch, 0.0);
     let aim_dir = (aim_rot * Vec3::NEG_Z).normalize();
     let ray_origin_g = turret_pos + glam::Vec3::new(0.0, 0.7, 0.0);
     let aim_dir_g = glam::Vec3::new(aim_dir.x, aim_dir.y, aim_dir.z);
-    let world_aim = sim_res
+    let raw_dist = sim_res
         .sim
         .raycast_world(ray_origin_g, aim_dir_g, 600.0)
-        .unwrap_or(ray_origin_g + aim_dir_g * 300.0);
+        .map(|p| p.distance(ray_origin_g).clamp(15.0, 400.0))
+        .unwrap_or(280.0);
+    let dist_k = (1.0 - (-10.0 * dt).exp()).clamp(0.0, 1.0);
+    sim_res.smoothed_aim_dist += (raw_dist - sim_res.smoothed_aim_dist) * dist_k;
+    let world_aim = ray_origin_g + aim_dir_g * sim_res.smoothed_aim_dist;
     sim_res.aim_world_point = Some(to_bevy_vec(world_aim));
 
     let Ok((mut cam_tf, mut proj)) = cam_q.single_mut() else {
@@ -731,8 +850,6 @@ fn update_camera_and_aim(
             p.fov = rig.sniper_fov_deg.to_radians();
         }
     } else {
-        // War Thunder over-the-turret framing:
-        // Focus point sits above the turret roof so the tank occupies the lower half of the screen.
         let (hull_pos, _) = sim_res.sim.hull_pose();
         let bp = &sim_res.sim.blueprint;
         let focus_y = if free_look {
@@ -741,7 +858,7 @@ fn update_camera_and_aim(
             bp.hull_height + bp.turret_height + 0.95
         };
         let target_focus = to_bevy_vec(hull_pos) + Vec3::new(0.0, focus_y, 0.0);
-        let lerp_t = (1.0 - (-12.0 * dt).exp()).clamp(0.0, 1.0);
+        let lerp_t = (1.0 - (-10.0 * dt).exp()).clamp(0.0, 1.0);
         rig.focus = rig.focus.lerp(target_focus, lerp_t);
 
         let offset = Vec3::new(
@@ -752,10 +869,14 @@ fn update_camera_and_aim(
         cam_tf.translation = rig.focus + offset;
         cam_tf.look_at(rig.focus, Vec3::Y);
 
-        let target_fov = if rig.tp_zoom_active { 30.0 } else { 58.0 };
+        let target_fov = if rig.tp_zoom_active {
+            (settings.fov_deg * 0.52).clamp(24.0, 38.0)
+        } else {
+            settings.fov_deg
+        };
         if let Projection::Perspective(p) = &mut *proj {
             let current = p.fov.to_degrees();
-            let next = current + (target_fov - current) * (12.0 * dt).min(1.0);
+            let next = current + (target_fov - current) * (10.0 * dt).min(1.0);
             p.fov = next.to_radians();
         }
     }
@@ -766,12 +887,18 @@ fn step_simulation(
     keys: Res<ButtonInput<KeyCode>>,
     mouse_buttons: Res<ButtonInput<MouseButton>>,
     mut contexts: EguiContexts,
+    settings: Res<GameSettings>,
     rig: Res<CameraRig>,
     mut sim_res: ResMut<SimResource>,
     mut builder: ResMut<BuilderState>,
     mut commands: Commands,
     shared: Res<SharedAssets>,
+    sound_bank: Res<SoundBank>,
 ) {
+    if settings.menu_open {
+        return;
+    }
+
     let ui_wants_keyboard = contexts
         .ctx_mut()
         .map(|ctx| ctx.egui_wants_keyboard_input())
@@ -782,19 +909,23 @@ fn step_simulation(
         return;
     }
 
+    let dt = time.delta_secs().min(0.05);
+    let mut raw_throttle = 0.0_f32;
+    let mut raw_steer = 0.0_f32;
     let mut input = ControlInput::default();
+
     if !ui_wants_keyboard {
         if keys.pressed(KeyCode::KeyW) {
-            input.throttle += 1.0;
+            raw_throttle += 1.0;
         }
         if keys.pressed(KeyCode::KeyS) {
-            input.throttle -= 1.0;
+            raw_throttle -= 1.0;
         }
         if keys.pressed(KeyCode::KeyD) {
-            input.steer += 1.0;
+            raw_steer += 1.0;
         }
         if keys.pressed(KeyCode::KeyA) {
-            input.steer -= 1.0;
+            raw_steer -= 1.0;
         }
         input.brake = keys.pressed(KeyCode::KeyB);
 
@@ -820,17 +951,32 @@ fn step_simulation(
     {
         input.fire = true;
     }
+
+    // Smooth throttle and steering response so the tank feels heavy & planted
+    let drive_rate = 3.0 + (1.0 - settings.drive_smoothing.clamp(0.1, 0.95)) * 18.0;
+    let dk = (1.0 - (-drive_rate * dt).exp()).clamp(0.0, 1.0);
+    sim_res.smooth_throttle += (raw_throttle - sim_res.smooth_throttle) * dk;
+    sim_res.smooth_steer += (raw_steer - sim_res.smooth_steer) * dk;
+    if raw_throttle == 0.0 && sim_res.smooth_throttle.abs() < 0.02 {
+        sim_res.smooth_throttle = 0.0;
+    }
+    if raw_steer == 0.0 && sim_res.smooth_steer.abs() < 0.02 {
+        sim_res.smooth_steer = 0.0;
+    }
+
+    input.throttle = sim_res.smooth_throttle;
+    input.steer = sim_res.smooth_steer;
     input.aim_world_point = sim_res
         .aim_world_point
         .map(|p| glam::Vec3::new(p.x, p.y, p.z));
 
-    let dt = time.delta_secs().min(0.05);
     sim_res.accumulator += dt;
     if sim_res.hit_cam_timer > 0.0 {
         sim_res.hit_cam_timer = (sim_res.hit_cam_timer - dt).max(0.0);
         sim_res.hit_cam_elapsed += dt;
     }
 
+    let gun_vol = settings.master_volume * settings.gun_volume;
     let mut steps = 0;
     let mut fire_pending = input.fire;
     while sim_res.accumulator >= FIXED_DT && steps < 6 {
@@ -842,25 +988,66 @@ fn step_simulation(
         sim_res.sim.step(step_input);
         if sim_res.sim.projectiles.len() > shots_before {
             sim_res.shots_fired += 1;
-            let (muzzle_pos, _) = sim_res.sim.muzzle_pose();
+            let (muzzle_pos, muzzle_dir) = sim_res.sim.muzzle_pose();
+            let mp = to_bevy_vec(muzzle_pos);
+            let md = to_bevy_vec(muzzle_dir);
+
+            // Cannon audio boom
+            play_one_shot(&mut commands, sound_bank.cannon_fire.clone(), gun_vol);
+
+            // Muzzle flash
             commands.spawn((
                 TimedEffectVisual {
-                    ttl: 0.06,
-                    max_ttl: 0.06,
+                    ttl: 0.07,
+                    max_ttl: 0.07,
                     shrink: true,
+                    velocity: Vec3::ZERO,
+                    expand_rate: 0.0,
                 },
                 Mesh3d(shared.muzzle_flash_mesh.clone()),
                 MeshMaterial3d(shared.muzzle_flash_mat.clone()),
-                Transform::from_translation(to_bevy_vec(muzzle_pos)),
+                Transform::from_translation(mp),
             ));
+
+            // Expanding muzzle blast smoke cloud
+            if settings.smoke_effects {
+                let side = md.cross(Vec3::Y).normalize_or(Vec3::X);
+                for i in 0..6 {
+                    let spread = (i as f32 - 2.5) * 0.55;
+                    let vel = md * (3.5 + (i % 3) as f32 * 1.4)
+                        + side * spread * 1.6
+                        + Vec3::Y * (0.6 + (i % 2) as f32 * 0.5);
+                    commands.spawn((
+                        TimedEffectVisual {
+                            ttl: 1.4,
+                            max_ttl: 1.4,
+                            shrink: false,
+                            velocity: vel,
+                            expand_rate: 2.4,
+                        },
+                        Mesh3d(shared.smoke_mesh.clone()),
+                        MeshMaterial3d(shared.smoke_mat.clone()),
+                        Transform::from_translation(mp + md * 0.35),
+                    ));
+                }
+            }
         }
 
         let reports: Vec<ShotReport> = sim_res.sim.recent_reports.clone();
         for rep in reports {
             match rep.outcome {
-                PenetrationOutcome::Penetrated => sim_res.penetrations += 1,
-                PenetrationOutcome::Ricochet => sim_res.ricochets += 1,
-                _ => {}
+                PenetrationOutcome::Penetrated => {
+                    sim_res.penetrations += 1;
+                    play_one_shot(&mut commands, sound_bank.hit_penetration.clone(), gun_vol * 0.8);
+                }
+                PenetrationOutcome::Ricochet => {
+                    sim_res.ricochets += 1;
+                    play_one_shot(&mut commands, sound_bank.hit_ricochet.clone(), gun_vol * 0.85);
+                }
+                PenetrationOutcome::NonPenetration => {
+                    play_one_shot(&mut commands, sound_bank.hit_penetration.clone(), gun_vol * 0.5);
+                }
+                PenetrationOutcome::TerrainHit => {}
             }
 
             let impact_mat = match rep.outcome {
@@ -875,11 +1062,28 @@ fn step_simulation(
                     ttl: 3.0,
                     max_ttl: 3.0,
                     shrink: true,
+                    velocity: Vec3::ZERO,
+                    expand_rate: 0.0,
                 },
                 Mesh3d(shared.impact_mesh.clone()),
                 MeshMaterial3d(impact_mat),
                 Transform::from_translation(to_bevy_vec(rep.impact_pos)),
             ));
+
+            if settings.smoke_effects {
+                commands.spawn((
+                    TimedEffectVisual {
+                        ttl: 1.6,
+                        max_ttl: 1.6,
+                        shrink: false,
+                        velocity: to_bevy_vec(rep.impact_normal) * 1.6 + Vec3::Y * 1.1,
+                        expand_rate: 2.2,
+                    },
+                    Mesh3d(shared.smoke_mesh.clone()),
+                    MeshMaterial3d(shared.dust_mat.clone()),
+                    Transform::from_translation(to_bevy_vec(rep.impact_pos)),
+                ));
+            }
 
             for (start, end) in &rep.spall_rays {
                 let s = to_bevy_vec(*start);
@@ -894,6 +1098,8 @@ fn step_simulation(
                             ttl: 3.5,
                             max_ttl: 3.5,
                             shrink: false,
+                            velocity: Vec3::ZERO,
+                            expand_rate: 0.0,
                         },
                         Mesh3d(shared.spall_mesh.clone()),
                         MeshMaterial3d(shared.spall_mat.clone()),
@@ -917,6 +1123,39 @@ fn step_simulation(
         steps += 1;
     }
 
+    // Track dust kicks up behind rear wheels when moving fast
+    if settings.smoke_effects {
+        let speed_kmh = sim_res.sim.telemetry().speed_kmh.abs();
+        if speed_kmh > 8.0 {
+            sim_res.dust_timer -= dt;
+            if sim_res.dust_timer <= 0.0 {
+                sim_res.dust_timer = (0.28 - speed_kmh * 0.0025).clamp(0.08, 0.25);
+                let (hull_pos, hull_rot) = sim_res.sim.hull_pose();
+                let bp = &sim_res.sim.blueprint;
+                for side in [-1.0_f32, 1.0] {
+                    let local = glam::Vec3::new(
+                        side * bp.track_center_x(),
+                        -bp.hull_height * 0.5 - bp.wheel_radius * 0.5,
+                        bp.hull_length * 0.42,
+                    );
+                    let world = to_bevy_vec(hull_pos + hull_rot * local);
+                    commands.spawn((
+                        TimedEffectVisual {
+                            ttl: 0.9,
+                            max_ttl: 0.9,
+                            shrink: false,
+                            velocity: Vec3::new(0.0, 0.9, 0.0),
+                            expand_rate: 1.6,
+                        },
+                        Mesh3d(shared.smoke_mesh.clone()),
+                        MeshMaterial3d(shared.dust_mat.clone()),
+                        Transform::from_translation(world).with_scale(Vec3::splat(0.6)),
+                    ));
+                }
+            }
+        }
+    }
+
     if let Some((dist, _pos, name)) = sim_res.sim.laser_rangefinder(600.0) {
         sim_res.lrf_distance = Some(dist);
         sim_res.lrf_target = name;
@@ -924,6 +1163,46 @@ fn step_simulation(
         sim_res.lrf_distance = None;
         sim_res.lrf_target = None;
     }
+}
+
+fn sync_audio_and_graphics(
+    mut settings: ResMut<GameSettings>,
+    sim_res: Res<SimResource>,
+    shared: Res<SharedAssets>,
+    mut images: ResMut<Assets<Image>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut sun_q: Query<&mut DirectionalLight, With<SunLightMarker>>,
+    engine_q: Query<&AudioSink, With<EngineAudioMarker>>,
+) {
+    // Update sun shadows toggle
+    if let Ok(mut sun) = sun_q.single_mut() {
+        sun.shadow_maps_enabled = settings.shadows_enabled;
+    }
+
+    // Regenerate camo texture live when changed in Settings or Builder
+    if settings.camo_dirty {
+        settings.camo_dirty = false;
+        let new_tex = generate_armor_texture(&mut images, settings.camo);
+        if let Some(m) = materials.get_mut(&shared.hull_mat) {
+            m.base_color_texture = Some(new_tex.clone());
+        }
+        if let Some(m) = materials.get_mut(&shared.turret_mat) {
+            m.base_color_texture = Some(new_tex);
+        }
+    }
+
+    // Update diesel engine audio pitch & volume from live RPM
+    let engine_vol = if settings.menu_open {
+        0.0
+    } else {
+        settings.master_volume * settings.engine_volume
+    };
+    update_engine_audio(
+        engine_q,
+        sim_res.sim.drivetrain.rpm,
+        sim_res.smooth_throttle.abs(),
+        engine_vol,
+    );
 }
 
 fn project_reticles(
@@ -934,12 +1213,10 @@ fn project_reticles(
         return;
     };
 
-    // Project independent mouse-aim point to screen
     sim_res.aim_screen_pos = sim_res
         .aim_world_point
         .and_then(|pt| camera.world_to_viewport(cam_gtf, pt).ok());
 
-    // Project physical gun barrel intersection to screen
     let (muzzle_pos, muzzle_dir) = sim_res.sim.muzzle_pose();
     let gun_world = if let Some((_dist, hit_pos, _)) = sim_res.sim.laser_rangefinder(600.0) {
         to_bevy_vec(hit_pos)
@@ -950,6 +1227,7 @@ fn project_reticles(
 }
 
 fn sync_tank_visuals(
+    time: Res<Time>,
     sim_res: Res<SimResource>,
     mut hull_q: Query<
         &mut Transform,
@@ -1006,28 +1284,33 @@ fn sync_tank_visuals(
     let hull_pos_b = to_bevy_vec(hull_pos);
     let hull_rot_b = to_bevy_quat(hull_rot);
 
+    // Smooth visual interpolation removes micro-stepping between 120Hz physics and monitor refresh
+    let dt = time.delta_secs().min(0.05);
+    let smooth = (1.0 - (-28.0 * dt).exp()).clamp(0.0, 1.0);
+
     if let Ok(mut tf) = hull_q.single_mut() {
-        tf.translation = hull_pos_b;
-        tf.rotation = hull_rot_b;
+        tf.translation = tf.translation.lerp(hull_pos_b, smooth);
+        tf.rotation = tf.rotation.slerp(hull_rot_b, smooth);
     }
 
     let (turret_pos, turret_rot) = sim.turret_pose();
     if let Ok(mut tf) = turret_q.single_mut() {
-        tf.translation = to_bevy_vec(turret_pos);
-        tf.rotation = to_bevy_quat(turret_rot);
+        tf.translation = tf.translation.lerp(to_bevy_vec(turret_pos), smooth);
+        tf.rotation = tf.rotation.slerp(to_bevy_quat(turret_rot), smooth);
     }
 
     let (pivot_pos, gun_rot) = sim.gun_pivot_pose();
     let gun_rot_b = to_bevy_quat(gun_rot);
     if let Ok(mut tf) = barrel_q.single_mut() {
         let recoil_vec = gun_rot_b * Vec3::Z * sim.barrel_recoil_offset;
-        tf.translation = to_bevy_vec(pivot_pos) + recoil_vec;
-        tf.rotation = gun_rot_b;
+        let target_pos = to_bevy_vec(pivot_pos) + recoil_vec;
+        tf.translation = tf.translation.lerp(target_pos, smooth);
+        tf.rotation = tf.rotation.slerp(gun_rot_b, smooth);
     }
 
     for (wheel_vis, mut tf) in &mut wheel_q {
         if let Some(w) = sim.wheels.get(wheel_vis.index) {
-            tf.translation = to_bevy_vec(w.world_center);
+            tf.translation = tf.translation.lerp(to_bevy_vec(w.world_center), smooth);
             tf.rotation = hull_rot_b * Quat::from_rotation_x(w.spin_angle);
         }
     }
@@ -1122,9 +1405,18 @@ fn sync_projectiles_and_effects(
         eff.ttl -= dt;
         if eff.ttl <= 0.0 {
             commands.entity(entity).despawn();
-        } else if eff.shrink {
-            let s = (eff.ttl / eff.max_ttl.max(0.01)).clamp(0.15, 1.0);
-            tf.scale = Vec3::splat(s);
+        } else {
+            if eff.velocity != Vec3::ZERO {
+                tf.translation += eff.velocity * dt;
+                eff.velocity *= (1.0 - 2.2 * dt).max(0.0);
+            }
+            if eff.expand_rate > 0.0 {
+                let s = tf.scale.x + eff.expand_rate * dt;
+                tf.scale = Vec3::splat(s);
+            } else if eff.shrink {
+                let s = (eff.ttl / eff.max_ttl.max(0.01)).clamp(0.15, 1.0);
+                tf.scale = Vec3::splat(s);
+            }
         }
     }
 }
@@ -1132,51 +1424,83 @@ fn sync_projectiles_and_effects(
 fn ui_system(
     mut contexts: EguiContexts,
     mut builder: ResMut<BuilderState>,
-    rig: Res<CameraRig>,
+    mut settings: ResMut<GameSettings>,
+    mut rig: ResMut<CameraRig>,
+    mut cursor_options: Single<&mut CursorOptions>,
+    mut exit: MessageWriter<AppExit>,
     sim_res: Res<SimResource>,
 ) -> Result {
     let ctx = contexts.ctx_mut()?;
     let tel = sim_res.sim.telemetry();
 
-    // 1) Reticle (optical ring sight on Shift, or clean War Thunder independent circle in 3rd person)
-    if rig.sniper_mode {
-        draw_optical_ring_sight(ctx, &sim_res, &rig);
-    } else {
-        draw_third_person_reticle(ctx, &sim_res, &rig);
+    // 1) Reticle (hidden when pause menu is open)
+    if !settings.menu_open {
+        if rig.sniper_mode {
+            draw_optical_ring_sight(ctx, &sim_res, &rig);
+        } else {
+            draw_third_person_reticle(ctx, &sim_res, &rig);
+        }
     }
 
-    // 2) Bottom-left minimal War Thunder vehicle status (hull/turret indicator + gear/rpm/speed)
-    if !rig.sniper_mode {
+    // 2) Bottom-left War Thunder vehicle status
+    if !rig.sniper_mode && !settings.menu_open {
         draw_bottom_left_status(ctx, &sim_res, &tel);
     }
 
-    // 3) Top-right X-Ray Hit Camera (War Thunder style) after hitting an armor plate
+    // 3) Top-right X-Ray Hit Camera
     if sim_res.hit_cam_timer > 0.0
+        && !settings.menu_open
         && let Some(rep) = &sim_res.last_report
     {
         draw_xray_hit_camera(ctx, rep, sim_res.hit_cam_elapsed);
     }
 
-    // 4) Tank & Shell Builder panel only when cursor is unlocked (Esc / Alt)
-    if !rig.cursor_locked {
+    // 4) Settings & Pause Menu (Esc)
+    if settings.menu_open {
+        match draw_settings_menu(ctx, &mut settings) {
+            MenuAction::None => {}
+            MenuAction::Resume => {
+                settings.menu_open = false;
+                builder.open = false;
+                rig.cursor_locked = true;
+                cursor_options.grab_mode = CursorGrabMode::Locked;
+                cursor_options.visible = false;
+            }
+            MenuAction::OpenBuilder => {
+                settings.menu_open = false;
+                builder.open = true;
+                rig.cursor_locked = false;
+                cursor_options.grab_mode = CursorGrabMode::None;
+                cursor_options.visible = true;
+            }
+            MenuAction::ResetTank => {
+                builder.pending_rebuild = Some(RebuildAction::ResetToSpawn);
+                settings.menu_open = false;
+            }
+            MenuAction::Quit => {
+                exit.write(AppExit::Success);
+            }
+        }
+    }
+
+    // 5) Tank & Shell Builder (Tab or unlocked mode) with live shell cutaway & 3D tank preview
+    if builder.open && !settings.menu_open {
         egui::Window::new("Tank & Shell Builder")
             .anchor(egui::Align2::LEFT_TOP, [10.0, 10.0])
-            .default_width(300.0)
+            .default_width(330.0)
             .resizable(true)
             .collapsible(true)
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    ui.checkbox(&mut builder.show_builder, "Show");
-                    ui.small("Click 3D view to drive/aim (Esc: UI)");
+                    ui.small("Click 3D view to drive | Tab: Builder | Esc: Settings");
                 });
-                if !builder.show_builder {
-                    return;
-                }
                 ui.separator();
 
                 egui::ScrollArea::vertical()
-                    .max_height(560.0)
+                    .max_height(610.0)
                     .show(ui, |ui| {
+                        let mut changed_3d = false;
+
                         ui.horizontal(|ui| {
                             ui.label("Name:");
                             ui.text_edit_singleline(&mut builder.draft.name);
@@ -1196,29 +1520,56 @@ fn ui_system(
                                 builder.pending_rebuild = Some(RebuildAction::RebuildInPlace);
                             }
                         });
+
+                        // Quick Camo selector right in the builder
+                        let prev_camo = settings.camo;
+                        egui::ComboBox::from_label("Camo")
+                            .selected_text(settings.camo.label())
+                            .show_ui(ui, |ui| {
+                                for c in CamoPattern::ALL {
+                                    ui.selectable_value(&mut settings.camo, c, c.label());
+                                }
+                            });
+                        if settings.camo != prev_camo {
+                            settings.camo_dirty = true;
+                        }
                         ui.separator();
 
                         let d = &mut builder.draft;
                         ui.collapsing("Hull & Mass", |ui| {
-                            ui.add(egui::Slider::new(&mut d.mass_tons, 10.0..=100.0).text("Mass (t)"));
-                            ui.add(egui::Slider::new(&mut d.hull_length, 4.0..=9.0).text("Length (m)"));
-                            ui.add(egui::Slider::new(&mut d.hull_width, 2.2..=4.4).text("Width (m)"));
-                            ui.add(egui::Slider::new(&mut d.hull_height, 0.8..=1.8).text("Height (m)"));
+                            changed_3d |= ui
+                                .add(egui::Slider::new(&mut d.mass_tons, 10.0..=100.0).text("Mass (t)"))
+                                .changed();
+                            changed_3d |= ui
+                                .add(egui::Slider::new(&mut d.hull_length, 4.0..=9.0).text("Length (m)"))
+                                .changed();
+                            changed_3d |= ui
+                                .add(egui::Slider::new(&mut d.hull_width, 2.2..=4.4).text("Width (m)"))
+                                .changed();
+                            changed_3d |= ui
+                                .add(egui::Slider::new(&mut d.hull_height, 0.8..=1.8).text("Height (m)"))
+                                .changed();
                         });
 
                         ui.collapsing("Engine & Mobility", |ui| {
-                            ui.add(
-                                egui::Slider::new(&mut d.engine_power_hp, 300.0..=2500.0)
-                                    .text("Power (hp)"),
-                            );
-                            ui.add(
-                                egui::Slider::new(&mut d.max_speed_kmh, 25.0..=90.0)
-                                    .text("Max Fwd (km/h)"),
-                            );
-                            ui.add(
-                                egui::Slider::new(&mut d.max_reverse_kmh, 10.0..=45.0)
-                                    .text("Max Rev (km/h)"),
-                            );
+                            changed_3d |= ui
+                                .add(
+                                    egui::Slider::new(&mut d.engine_power_hp, 300.0..=2500.0)
+                                        .text("Power (hp)"),
+                                )
+                                .changed();
+                            changed_3d |= ui
+                                .add(
+                                    egui::Slider::new(&mut d.max_speed_kmh, 25.0..=90.0)
+                                        .text("Max Fwd (km/h)"),
+                                )
+                                .changed();
+                            changed_3d |= ui
+                                .add(
+                                    egui::Slider::new(&mut d.max_reverse_kmh, 10.0..=45.0)
+                                        .text("Max Rev (km/h)"),
+                                )
+                                .changed();
                             ui.label(format!(
                                 "Power-to-weight: {:.1} hp/t",
                                 d.power_to_weight_hp_per_ton()
@@ -1226,150 +1577,221 @@ fn ui_system(
                         });
 
                         ui.collapsing("Running Gear", |ui| {
-                            ui.add(
-                                egui::Slider::new(&mut d.wheels_per_side, 4..=8)
-                                    .text("Wheels / side"),
-                            );
-                            ui.add(
-                                egui::Slider::new(&mut d.wheel_radius, 0.24..=0.48)
-                                    .text("Wheel radius (m)"),
-                            );
-                            ui.add(
-                                egui::Slider::new(&mut d.suspension_travel, 0.28..=0.75)
-                                    .text("Travel (m)"),
-                            );
-                            ui.add(
-                                egui::Slider::new(&mut d.suspension_freq_hz, 1.0..=2.6)
-                                    .text("Stiffness (Hz)"),
-                            );
-                            ui.add(
-                                egui::Slider::new(&mut d.damping_ratio, 0.3..=1.0).text("Damping"),
-                            );
+                            changed_3d |= ui
+                                .add(
+                                    egui::Slider::new(&mut d.wheels_per_side, 4..=8)
+                                        .text("Wheels / side"),
+                                )
+                                .changed();
+                            changed_3d |= ui
+                                .add(
+                                    egui::Slider::new(&mut d.wheel_radius, 0.24..=0.48)
+                                        .text("Wheel radius (m)"),
+                                )
+                                .changed();
+                            changed_3d |= ui
+                                .add(
+                                    egui::Slider::new(&mut d.suspension_travel, 0.28..=0.75)
+                                        .text("Travel (m)"),
+                                )
+                                .changed();
+                            changed_3d |= ui
+                                .add(
+                                    egui::Slider::new(&mut d.suspension_freq_hz, 1.0..=2.6)
+                                        .text("Stiffness (Hz)"),
+                                )
+                                .changed();
+                            changed_3d |= ui
+                                .add(
+                                    egui::Slider::new(&mut d.damping_ratio, 0.3..=1.0).text("Damping"),
+                                )
+                                .changed();
                         });
 
                         ui.collapsing("Turret & Gun", |ui| {
-                            ui.add(
-                                egui::Slider::new(&mut d.turret_length, 1.8..=4.5)
-                                    .text("Turret len (m)"),
-                            );
-                            ui.add(
-                                egui::Slider::new(&mut d.turret_width, 1.4..=3.4)
-                                    .text("Turret width (m)"),
-                            );
-                            ui.add(
-                                egui::Slider::new(&mut d.turret_height, 0.45..=1.1)
-                                    .text("Turret h (m)"),
-                            );
-                            ui.add(
-                                egui::Slider::new(&mut d.turret_traverse_deg_s, 10.0..=70.0)
-                                    .text("Traverse (deg/s)"),
-                            );
-                            ui.add(
-                                egui::Slider::new(&mut d.gun_caliber_mm, 57.0..=155.0)
-                                    .text("Caliber (mm)"),
-                            );
-                            ui.add(
-                                egui::Slider::new(&mut d.barrel_length, 2.5..=7.5)
-                                    .text("Barrel len (m)"),
-                            );
-                            ui.add(
-                                egui::Slider::new(&mut d.reload_time_s, 0.8..=10.0)
-                                    .text("Reload (s)"),
-                            );
+                            changed_3d |= ui
+                                .add(
+                                    egui::Slider::new(&mut d.turret_length, 1.8..=4.5)
+                                        .text("Turret len (m)"),
+                                )
+                                .changed();
+                            changed_3d |= ui
+                                .add(
+                                    egui::Slider::new(&mut d.turret_width, 1.4..=3.4)
+                                        .text("Turret width (m)"),
+                                )
+                                .changed();
+                            changed_3d |= ui
+                                .add(
+                                    egui::Slider::new(&mut d.turret_height, 0.45..=1.1)
+                                        .text("Turret h (m)"),
+                                )
+                                .changed();
+                            changed_3d |= ui
+                                .add(
+                                    egui::Slider::new(&mut d.turret_traverse_deg_s, 10.0..=70.0)
+                                        .text("Traverse (deg/s)"),
+                                )
+                                .changed();
+                            changed_3d |= ui
+                                .add(
+                                    egui::Slider::new(&mut d.gun_caliber_mm, 57.0..=155.0)
+                                        .text("Caliber (mm)"),
+                                )
+                                .changed();
+                            changed_3d |= ui
+                                .add(
+                                    egui::Slider::new(&mut d.barrel_length, 2.5..=7.5)
+                                        .text("Barrel len (m)"),
+                                )
+                                .changed();
+                            changed_3d |= ui
+                                .add(
+                                    egui::Slider::new(&mut d.reload_time_s, 0.8..=10.0)
+                                        .text("Reload (s)"),
+                                )
+                                .changed();
                         });
 
-                        ui.collapsing("Shell Designer", |ui| {
-                            ui.horizontal(|ui| {
-                                if ui.button("APFSDS").clicked() {
-                                    d.shell = ShellBlueprint::apfsds_125mm();
-                                    d.shell.caliber_mm = d.gun_caliber_mm;
-                                }
-                                if ui.button("HEAT-FS").clicked() {
-                                    d.shell = ShellBlueprint::heat_fs_125mm();
-                                    d.shell.caliber_mm = d.gun_caliber_mm;
-                                }
-                                if ui.button("HE-FRAG").clicked() {
-                                    d.shell = ShellBlueprint::he_125mm();
-                                    d.shell.caliber_mm = d.gun_caliber_mm;
-                                }
-                            });
+                        // Shell Designer with live cross-section cutaway diagram!
+                        egui::CollapsingHeader::new("Shell Designer (Cutaway)")
+                            .default_open(true)
+                            .show(ui, |ui| {
+                                d.shell.caliber_mm = d.gun_caliber_mm;
+                                draw_shell_cutaway(ui, &d.shell);
+                                ui.add_space(4.0);
 
-                            egui::ComboBox::from_label("Type")
-                                .selected_text(d.shell.shell_type.label())
-                                .show_ui(ui, |ui| {
-                                    ui.selectable_value(
-                                        &mut d.shell.shell_type,
-                                        ShellType::Apfsds,
-                                        ShellType::Apfsds.label(),
-                                    );
-                                    ui.selectable_value(
-                                        &mut d.shell.shell_type,
-                                        ShellType::HeatFs,
-                                        ShellType::HeatFs.label(),
-                                    );
-                                    ui.selectable_value(
-                                        &mut d.shell.shell_type,
-                                        ShellType::He,
-                                        ShellType::He.label(),
-                                    );
+                                ui.horizontal(|ui| {
+                                    if ui.button("APFSDS").clicked() {
+                                        d.shell = ShellBlueprint::apfsds_125mm();
+                                        d.shell.caliber_mm = d.gun_caliber_mm;
+                                        changed_3d = true;
+                                    }
+                                    if ui.button("HEAT-FS").clicked() {
+                                        d.shell = ShellBlueprint::heat_fs_125mm();
+                                        d.shell.caliber_mm = d.gun_caliber_mm;
+                                        changed_3d = true;
+                                    }
+                                    if ui.button("HE-FRAG").clicked() {
+                                        d.shell = ShellBlueprint::he_125mm();
+                                        d.shell.caliber_mm = d.gun_caliber_mm;
+                                        changed_3d = true;
+                                    }
                                 });
 
-                            if d.shell.shell_type == ShellType::Apfsds {
-                                egui::ComboBox::from_label("Core")
-                                    .selected_text(d.shell.material.label())
+                                egui::ComboBox::from_label("Type")
+                                    .selected_text(d.shell.shell_type.label())
                                     .show_ui(ui, |ui| {
-                                        ui.selectable_value(
-                                            &mut d.shell.material,
-                                            PenetratorMaterial::TungstenAlloy,
-                                            PenetratorMaterial::TungstenAlloy.label(),
-                                        );
-                                        ui.selectable_value(
-                                            &mut d.shell.material,
-                                            PenetratorMaterial::DepletedUranium,
-                                            PenetratorMaterial::DepletedUranium.label(),
-                                        );
-                                        ui.selectable_value(
-                                            &mut d.shell.material,
-                                            PenetratorMaterial::HardenedSteel,
-                                            PenetratorMaterial::HardenedSteel.label(),
-                                        );
+                                        changed_3d |= ui
+                                            .selectable_value(
+                                                &mut d.shell.shell_type,
+                                                ShellType::Apfsds,
+                                                ShellType::Apfsds.label(),
+                                            )
+                                            .changed();
+                                        changed_3d |= ui
+                                            .selectable_value(
+                                                &mut d.shell.shell_type,
+                                                ShellType::HeatFs,
+                                                ShellType::HeatFs.label(),
+                                            )
+                                            .changed();
+                                        changed_3d |= ui
+                                            .selectable_value(
+                                                &mut d.shell.shell_type,
+                                                ShellType::He,
+                                                ShellType::He.label(),
+                                            )
+                                            .changed();
                                     });
-                                ui.add(
-                                    egui::Slider::new(&mut d.shell.rod_diameter_mm, 14.0..=45.0)
-                                        .text("Rod dia (mm)"),
-                                );
-                                ui.add(
-                                    egui::Slider::new(&mut d.shell.rod_length_mm, 250.0..=900.0)
-                                        .text("Rod len (mm)"),
-                                );
-                            } else {
-                                ui.add(
-                                    egui::Slider::new(&mut d.shell.explosive_mass_kg, 0.3..=8.0)
-                                        .text("Explosive (kg)"),
-                                );
-                            }
 
-                            ui.add(
-                                egui::Slider::new(&mut d.shell.mass_kg, 1.5..=30.0)
-                                    .text("Shell mass (kg)"),
-                            );
-                            ui.add(
-                                egui::Slider::new(&mut d.shell.muzzle_velocity_ms, 500.0..=2100.0)
-                                    .text("Velocity (m/s)"),
-                            );
+                                if d.shell.shell_type == ShellType::Apfsds {
+                                    egui::ComboBox::from_label("Core")
+                                        .selected_text(d.shell.material.label())
+                                        .show_ui(ui, |ui| {
+                                            changed_3d |= ui
+                                                .selectable_value(
+                                                    &mut d.shell.material,
+                                                    PenetratorMaterial::TungstenAlloy,
+                                                    PenetratorMaterial::TungstenAlloy.label(),
+                                                )
+                                                .changed();
+                                            changed_3d |= ui
+                                                .selectable_value(
+                                                    &mut d.shell.material,
+                                                    PenetratorMaterial::DepletedUranium,
+                                                    PenetratorMaterial::DepletedUranium.label(),
+                                                )
+                                                .changed();
+                                            changed_3d |= ui
+                                                .selectable_value(
+                                                    &mut d.shell.material,
+                                                    PenetratorMaterial::HardenedSteel,
+                                                    PenetratorMaterial::HardenedSteel.label(),
+                                                )
+                                                .changed();
+                                        });
+                                    changed_3d |= ui
+                                        .add(
+                                            egui::Slider::new(
+                                                &mut d.shell.rod_diameter_mm,
+                                                14.0..=45.0,
+                                            )
+                                            .text("Rod dia (mm)"),
+                                        )
+                                        .changed();
+                                    changed_3d |= ui
+                                        .add(
+                                            egui::Slider::new(
+                                                &mut d.shell.rod_length_mm,
+                                                250.0..=900.0,
+                                            )
+                                            .text("Rod len (mm)"),
+                                        )
+                                        .changed();
+                                } else {
+                                    changed_3d |= ui
+                                        .add(
+                                            egui::Slider::new(
+                                                &mut d.shell.explosive_mass_kg,
+                                                0.3..=8.0,
+                                            )
+                                            .text("Explosive (kg)"),
+                                        )
+                                        .changed();
+                                }
 
-                            d.shell.caliber_mm = d.gun_caliber_mm;
-                            let pen0 = d
-                                .shell
-                                .estimate_penetration_mm(d.shell.muzzle_velocity_ms, 0.0);
-                            let v1000 = d.shell.velocity_at_distance(1000.0);
-                            let pen1000 = d.shell.estimate_penetration_mm(v1000, 0.0);
-                            ui.separator();
-                            ui.small(format!(
-                                "Est. RHA pen: {:.0} mm (0m) | {:.0} mm (1000m)",
-                                pen0, pen1000
-                            ));
-                        });
+                                changed_3d |= ui
+                                    .add(
+                                        egui::Slider::new(&mut d.shell.mass_kg, 1.5..=30.0)
+                                            .text("Shell mass (kg)"),
+                                    )
+                                    .changed();
+                                changed_3d |= ui
+                                    .add(
+                                        egui::Slider::new(
+                                            &mut d.shell.muzzle_velocity_ms,
+                                            500.0..=2100.0,
+                                        )
+                                        .text("Velocity (m/s)"),
+                                    )
+                                    .changed();
+
+                                let pen0 = d
+                                    .shell
+                                    .estimate_penetration_mm(d.shell.muzzle_velocity_ms, 0.0);
+                                let v1000 = d.shell.velocity_at_distance(1000.0);
+                                let pen1000 = d.shell.estimate_penetration_mm(v1000, 0.0);
+                                ui.separator();
+                                ui.small(format!(
+                                    "Est. RHA pen: {:.0} mm (0m) | {:.0} mm (1000m)",
+                                    pen0, pen1000
+                                ));
+                            });
+
+                        if changed_3d && settings.live_3d_preview {
+                            builder.pending_rebuild = Some(RebuildAction::RebuildInPlace);
+                        }
 
                         ui.add_space(6.0);
                         ui.horizontal(|ui| {
@@ -1425,9 +1847,6 @@ fn ui_system(
     Ok(())
 }
 
-/// Clean War Thunder 3rd-person reticle:
-/// - Independent mouse-aim circle (moves freely across the screen ahead of camera lag)
-/// - Live physical gun barrel indicator + circular reload progress ring
 fn draw_third_person_reticle(ctx: &egui::Context, sim_res: &SimResource, rig: &CameraRig) {
     let rect = ctx.content_rect();
     let painter = ctx.layer_painter(egui::LayerId::new(
@@ -1435,7 +1854,6 @@ fn draw_third_person_reticle(ctx: &egui::Context, sim_res: &SimResource, rig: &C
         egui::Id::new("wt_tp_reticle"),
     ));
 
-    // 1) Independent mouse-aim circle (hidden while holding C free-look)
     if !rig.free_look_active
         && let Some(apos) = sim_res.aim_screen_pos
     {
@@ -1448,7 +1866,6 @@ fn draw_third_person_reticle(ctx: &egui::Context, sim_res: &SimResource, rig: &C
         }
     }
 
-    // 2) Physical gun barrel circle + reload progress arc (like War Thunder screenshot_992)
     if let Some(gpos) = sim_res.gun_screen_pos {
         let gp = egui::pos2(gpos.x, gpos.y);
         if rect.contains(gp) {
@@ -1480,7 +1897,6 @@ fn draw_third_person_reticle(ctx: &egui::Context, sim_res: &SimResource, rig: &C
     }
 }
 
-/// Circular optical gunner sight (Shift): clean dark military reticle + reload arc.
 fn draw_optical_ring_sight(ctx: &egui::Context, sim_res: &SimResource, rig: &CameraRig) {
     let rect = ctx.content_rect();
     let center = rect.center();
@@ -1490,7 +1906,6 @@ fn draw_optical_ring_sight(ctx: &egui::Context, sim_res: &SimResource, rig: &Cam
         egui::Id::new("wt_optical_sight"),
     ));
 
-    // Crisp outer ring bezel
     painter.circle_stroke(
         center,
         radius,
@@ -1576,7 +1991,6 @@ fn draw_optical_ring_sight(ctx: &egui::Context, sim_res: &SimResource, rig: &Cam
     painter.line_segment([center, center + egui::vec2(-7.0, 9.0)], egui::Stroke::new(1.5, reticle_col));
     painter.line_segment([center, center + egui::vec2(7.0, 9.0)], egui::Stroke::new(1.5, reticle_col));
 
-    // Reload progress arc around center if reloading
     let reload_rem = sim_res.sim.reload_timer_s;
     if reload_rem > 0.01 {
         let progress = (1.0 - reload_rem / sim_res.sim.blueprint.reload_time_s.max(0.1)).clamp(0.0, 1.0);
@@ -1590,13 +2004,11 @@ fn draw_optical_ring_sight(ctx: &egui::Context, sim_res: &SimResource, rig: &Cam
         );
     }
 
-    // Physical barrel alignment indicator inside optic
     if let Some(gpos) = sim_res.gun_screen_pos {
         let gp = egui::pos2(gpos.x, gpos.y);
         if (gp - center).length() < radius * 0.92 {
             let lag_col = egui::Color32::from_rgba_unmultiplied(210, 45, 35, 190);
-            let lag_stroke = egui::Stroke::new(1.1, lag_col);
-            painter.circle_stroke(gp, 5.0, lag_stroke);
+            painter.circle_stroke(gp, 5.0, egui::Stroke::new(1.1, lag_col));
         }
     }
 
@@ -1623,7 +2035,6 @@ fn draw_optical_ring_sight(ctx: &egui::Context, sim_res: &SimResource, rig: &Cam
     );
 }
 
-/// Compact War Thunder-style bottom-left tank status widget (hull/turret compass + gear/rpm/speed).
 fn draw_bottom_left_status(
     ctx: &egui::Context,
     sim_res: &SimResource,
@@ -1640,7 +2051,7 @@ fn draw_bottom_left_status(
     painter.circle_filled(
         center,
         r,
-        egui::Color32::from_rgba_unmultiplied(22, 26, 30, 145),
+        egui::Color32::from_rgba_unmultiplied(22, 26, 30, 150),
     );
     painter.circle_stroke(
         center,
@@ -1648,7 +2059,6 @@ fn draw_bottom_left_status(
         egui::Stroke::new(1.2, egui::Color32::from_rgba_unmultiplied(180, 190, 195, 110)),
     );
 
-    // Hull silhouette (pointing up)
     let hull_rect = egui::Rect::from_center_size(center, egui::vec2(22.0, 42.0));
     painter.rect_stroke(
         hull_rect,
@@ -1657,8 +2067,7 @@ fn draw_bottom_left_status(
         egui::StrokeKind::Middle,
     );
 
-    // Turret & barrel rotated by turret_yaw_rad
-    let yaw = -sim_res.sim.turret_yaw_rad; // screen-space clockwise
+    let yaw = -sim_res.sim.turret_yaw_rad;
     let dir = egui::vec2(yaw.sin(), -yaw.cos());
     painter.circle_stroke(
         center,
@@ -1670,7 +2079,6 @@ fn draw_bottom_left_status(
         egui::Stroke::new(2.2, egui::Color32::from_rgba_unmultiplied(235, 240, 230, 240)),
     );
 
-    // Compact telemetry text to the right of the circle
     let text_x = center.x + r + 12.0;
     let font = egui::FontId::monospace(12.5);
     let col = egui::Color32::from_rgba_unmultiplied(235, 240, 235, 235);
@@ -1706,8 +2114,6 @@ fn draw_bottom_left_status(
     }
 }
 
-/// War Thunder-style top-right X-Ray Hit Camera showing armor cross-section, impact angle,
-/// penetration/ricochet animation, and post-penetration spalling cone.
 fn draw_xray_hit_camera(ctx: &egui::Context, rep: &ShotReport, elapsed: f32) {
     let rect = ctx.content_rect();
     let box_w = 290.0;
@@ -1721,7 +2127,6 @@ fn draw_xray_hit_camera(ctx: &egui::Context, rep: &ShotReport, elapsed: f32) {
         egui::Id::new("wt_xray_hitcam"),
     ));
 
-    // Dark X-Ray background panel
     painter.rect_filled(
         box_rect,
         4.0,
@@ -1748,10 +2153,8 @@ fn draw_xray_hit_camera(ctx: &egui::Context, rep: &ShotReport, elapsed: f32) {
         title_col,
     );
 
-    // Cross-section diagram area
     let diag_center = egui::pos2(box_rect.center().x, box_rect.top() + 86.0);
     let obliq_rad = rep.obliquity_deg.clamp(0.0, 82.0).to_radians();
-    // Armor plate tilted by impact obliquity
     let plate_dir = egui::vec2(obliq_rad.sin(), -obliq_rad.cos());
     let plate_norm = egui::vec2(-plate_dir.y, plate_dir.x);
     let plate_half_h = 46.0;
@@ -1769,7 +2172,6 @@ fn draw_xray_hit_camera(ctx: &egui::Context, rep: &ShotReport, elapsed: f32) {
         egui::Stroke::new(1.4, egui::Color32::from_rgba_unmultiplied(185, 205, 220, 220)),
     ));
 
-    // Animated incoming shell arrow from left -> impact point
     let anim_t = (elapsed / 0.35).clamp(0.0, 1.0);
     let start_pt = egui::pos2(box_rect.left() + 20.0, diag_center.y);
     let hit_pt = diag_center - egui::vec2(plate_half_t * 0.6, 0.0);
@@ -1779,11 +2181,9 @@ fn draw_xray_hit_camera(ctx: &egui::Context, rep: &ShotReport, elapsed: f32) {
         egui::Stroke::new(2.2, egui::Color32::from_rgb(245, 215, 110)),
     );
 
-    // Post-impact visualization after shell reaches armor
     if anim_t >= 0.95 {
         match rep.outcome {
             PenetrationOutcome::Penetrated => {
-                // Main residual penetrator + orange-red spalling cone to the right
                 let spall_t = ((elapsed - 0.32) / 0.45).clamp(0.0, 1.0);
                 let exit_pt = diag_center + egui::vec2(plate_half_t * 0.8, 0.0);
                 painter.line_segment(
@@ -1820,7 +2220,6 @@ fn draw_xray_hit_camera(ctx: &egui::Context, rep: &ShotReport, elapsed: f32) {
         }
     }
 
-    // Bottom readout inside X-Ray box
     let armor_str = rep.armor_label.as_deref().unwrap_or("Armor");
     painter.text(
         egui::pos2(box_rect.left() + 10.0, box_rect.bottom() - 28.0),

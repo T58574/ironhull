@@ -352,9 +352,9 @@ impl TankSimulation {
             let desired_yaw = (-to_target_hull.x).atan2(-to_target_hull.z);
             let yaw_err = wrap_angle(desired_yaw - self.turret_yaw_rad);
             let max_yaw_step = traverse_rad_s * dt;
-            self.turret_yaw_rad = wrap_angle(
-                self.turret_yaw_rad + yaw_err.clamp(-max_yaw_step, max_yaw_step),
-            );
+            // Smooth proportional slowdown near target to eliminate micro-jitter
+            let yaw_step = (yaw_err * 14.0 * dt).clamp(-max_yaw_step, max_yaw_step);
+            self.turret_yaw_rad = wrap_angle(self.turret_yaw_rad + yaw_step);
 
             // Desired pitch in turret frame
             let (_, turret_rot) = self.turret_pose();
@@ -368,7 +368,8 @@ impl TankSimulation {
             let desired_pitch = to_target_turret.y.atan2(horiz);
             let pitch_err = desired_pitch - self.gun_pitch_rad;
             let max_pitch_step = elev_rad_s * dt;
-            self.gun_pitch_rad += pitch_err.clamp(-max_pitch_step, max_pitch_step);
+            let pitch_step = (pitch_err * 14.0 * dt).clamp(-max_pitch_step, max_pitch_step);
+            self.gun_pitch_rad += pitch_step;
         } else {
             self.turret_yaw_rad = wrap_angle(
                 self.turret_yaw_rad + input.turret_yaw_input.clamp(-1.0, 1.0) * traverse_rad_s * dt,
