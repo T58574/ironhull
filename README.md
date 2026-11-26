@@ -21,11 +21,13 @@ cargo run --release -p tank-app
 
 ## Controls
 
+- `Click 3D View`: Lock mouse for War Thunder aiming (`Esc` or `Alt` to release cursor for UI)
 - `W` / `S`: Forward / Reverse
 - `A` / `D`: Steer (neutral pivot turn when stationary)
-- `Shift` or `B`: Brake
-- `Right Click + Drag` / `Mouse Wheel`: Aim camera / Zoom (`C` for free look)
-- `V` or `Tab`: Toggle Gunner Sniper Sight
-- `Q` / `E` / `R` / `F` or Arrow Keys: Manual turret & gun override
-- `Space` or `Left Click`: Fire main gun
+- `B`: Brake
+- `Mouse Move`: Aim camera & stabilized turret (`C` to hold free look)
+- `Left Shift` or `V`: Toggle Gunner Optical Ring Sight
+- `Right Click` / `Mouse Wheel`: Optical Zoom
+- `Left Click` or `Space`: Fire main gun
+- `Arrow Keys`: Manual turret & gun override
 - `Backspace`: Reset tank to spawn
