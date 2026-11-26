@@ -4,12 +4,13 @@ A modular modern tank design & physics simulator written in Rust (`tank-core` + 
 
 ## Workspace Layout
 
-- `crates/tank-core`: Deterministic physics & ballistics core (`rapier3d` at 120 Hz fixed step) with zero rendering dependencies:
+- `crates/tank-core`: Deterministic physics, drivetrain & ballistics core (`rapier3d` at 120 Hz fixed step) with zero rendering dependencies:
   - Per-road-wheel raycast suspension with mass-scaled spring/damper solver and bump stops
-  - Differential tracked drivetrain with neutral pivot turning and lateral/longitudinal grip limits
-  - Turret traverse, gun elevation, ballistic projectile flight with drag, continuous hit detection, and hydraulic recoil impulse rocking the hull
-  - Shared `ProvingGround` obstacle layout used identically by physics and rendering
-- `crates/tank-app`: 3D proving ground, interactive Tank Builder UI (`bevy_egui`), telemetry HUD, orbital camera, and impact markers.
+  - Multi-speed automatic gearbox (`F1..F6 / N / R1..R2`), RPM curve, and differential tracked steering with neutral pivot turning
+  - Stabilized two-axis turret & gun aim tracking (War Thunder style) + laser rangefinder
+  - Shell Designer & terminal ballistics: Lanz-Odermatt APFSDS penetration, HEAT-FS shaped-charge jet, HE-FRAG, obliquity LOS armor, Composite/ERA effectiveness, ricochets, and post-penetration spalling cones
+  - JSON blueprint save/load (`blueprints/*.json`)
+- `crates/tank-app`: 3D proving ground with animated track belts, gunner sniper sight (`V`/`Tab`), interactive Tank & Shell Builder UI (`bevy_egui`), telemetry & shot report HUD.
 
 ## Running
 
@@ -23,8 +24,8 @@ cargo run --release -p tank-app
 - `W` / `S`: Forward / Reverse
 - `A` / `D`: Steer (neutral pivot turn when stationary)
 - `Shift` or `B`: Brake
-- `Q` / `E` or `Left` / `Right`: Turret traverse
-- `R` / `F` or `Up` / `Down`: Gun elevation
+- `Right Click + Drag` / `Mouse Wheel`: Aim camera / Zoom (`C` for free look)
+- `V` or `Tab`: Toggle Gunner Sniper Sight
+- `Q` / `E` / `R` / `F` or Arrow Keys: Manual turret & gun override
 - `Space` or `Left Click`: Fire main gun
-- `Right Click + Drag` / `Mouse Wheel`: Orbit & zoom camera
 - `Backspace`: Reset tank to spawn

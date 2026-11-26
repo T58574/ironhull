@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::f32::consts::TAU;
+use std::f32::consts::{PI, TAU};
 
 use glam::{Quat, Vec3};
 use rapier3d::prelude::{
@@ -7,7 +7,9 @@ use rapier3d::prelude::{
     RigidBodyHandle, Vector,
 };
 
+use crate::ballistics::{ArmorSpec, PenetrationOutcome, ShellBlueprint, ShotReport, resolve_impact};
 use crate::config::TankBlueprint;
+use crate::drivetrain::Drivetrain;
 use crate::terrain::{ObstacleKind, ProvingGround};
 
 pub const FIXED_DT: f32 = 1.0 / 120.0;
@@ -20,10 +22,12 @@ pub struct ControlInput {
     pub steer: f32,
     /// Handbrake / full stop.
     pub brake: bool,
-    /// Turret yaw rate input in [-1.0, 1.0] (+1 = left/CCW, -1 = right/CW).
+    /// Manual turret yaw rate input in [-1.0, 1.0] (+1 = left/CCW, -1 = right/CW).
     pub turret_yaw_input: f32,
-    /// Gun elevation rate input in [-1.0, 1.0] (+1 = up, -1 = down).
+    /// Manual gun elevation rate input in [-1.0, 1.0] (+1 = up, -1 = down).
     pub gun_pitch_input: f32,
+    /// Optional world-space point for War Thunder-style stabilized turret & gun tracking.
+    pub aim_world_point: Option<Vec3>,
     /// Request firing the main gun.
     pub fire: bool,
 }
@@ -47,25 +51,19 @@ pub struct WheelState {
 #[derive(Debug, Clone)]
 pub struct ProjectileState {
     pub id: u64,
+    pub shell: ShellBlueprint,
+    pub origin: Vec3,
     pub position: Vec3,
     pub velocity: Vec3,
-    pub caliber_mm: f32,
-    pub mass_kg: f32,
     pub age_s: f32,
+    pub ricochets: u8,
 }
 
 #[derive(Debug, Clone)]
-pub struct ImpactEvent {
-    pub position: Vec3,
-    pub normal: Vec3,
-    pub speed_ms: f32,
-    pub hit_target: bool,
-    pub target_name: Option<String>,
-}
-
-#[derive(Debug, Clone, Copy)]
 pub struct TankTelemetry {
     pub speed_kmh: f32,
+    pub rpm: f32,
+    pub gear_label: String,
     pub grounded_wheels: usize,
     pub total_wheels: usize,
     pub turret_yaw_deg: f32,
@@ -76,12 +74,20 @@ pub struct TankTelemetry {
     pub hull_roll_deg: f32,
 }
 
+struct ColliderMeta {
+    #[allow(dead_code)]
+    kind: ObstacleKind,
+    name: String,
+    armor: Option<ArmorSpec>,
+}
+
 pub struct TankSimulation {
     pub blueprint: TankBlueprint,
     pub ground: ProvingGround,
+    pub drivetrain: Drivetrain,
     world: PhysicsWorld,
     hull_body: RigidBodyHandle,
-    collider_metadata: HashMap<ColliderHandle, (ObstacleKind, String)>,
+    collider_metadata: HashMap<ColliderHandle, ColliderMeta>,
 
     pub wheels: Vec<WheelState>,
     /// Turret yaw relative to hull in radians (0 = forward along -Z, + = CCW/left).
@@ -98,7 +104,7 @@ pub struct TankSimulation {
 
     pub projectiles: Vec<ProjectileState>,
     next_projectile_id: u64,
-    pub recent_impacts: Vec<ImpactEvent>,
+    pub recent_reports: Vec<ShotReport>,
 }
 
 impl TankSimulation {
@@ -121,7 +127,14 @@ impl TankSimulation {
             .restitution(0.0)
             .build();
             let handle = world.insert_collider(collider, None);
-            collider_metadata.insert(handle, (obs.kind, obs.name.clone()));
+            collider_metadata.insert(
+                handle,
+                ColliderMeta {
+                    kind: obs.kind,
+                    name: obs.name.clone(),
+                    armor: obs.armor,
+                },
+            );
         }
 
         let hull_body = Self::spawn_hull(&mut world, &blueprint, ground.spawn_position);
@@ -130,6 +143,7 @@ impl TankSimulation {
         let mut sim = Self {
             blueprint,
             ground,
+            drivetrain: Drivetrain::new(),
             world,
             hull_body,
             collider_metadata,
@@ -143,14 +157,13 @@ impl TankSimulation {
             barrel_recoil_offset: 0.0,
             projectiles: Vec::new(),
             next_projectile_id: 1,
-            recent_impacts: Vec::new(),
+            recent_reports: Vec::new(),
         };
-        // Populate initial wheel world positions.
         sim.sync_wheel_world_positions();
         sim
     }
 
-    /// Rebuild the tank with updated blueprint parameters at spawn position.
+    /// Rebuild the tank with updated blueprint parameters.
     pub fn rebuild_tank(&mut self, blueprint: TankBlueprint, keep_position: bool) {
         let spawn_pos = if keep_position {
             let (pos, _) = self.hull_pose();
@@ -161,6 +174,7 @@ impl TankSimulation {
 
         self.world.remove_body_with_colliders(self.hull_body, true);
         self.blueprint = blueprint.sanitized();
+        self.drivetrain = Drivetrain::new();
         self.hull_body = Self::spawn_hull(&mut self.world, &self.blueprint, spawn_pos);
         self.wheels = Self::init_wheels(&self.blueprint);
         self.turret_yaw_rad = 0.0;
@@ -176,7 +190,7 @@ impl TankSimulation {
         let bp = self.blueprint.clone();
         self.rebuild_tank(bp, false);
         self.projectiles.clear();
-        self.recent_impacts.clear();
+        self.recent_reports.clear();
     }
 
     fn spawn_hull(world: &mut PhysicsWorld, bp: &TankBlueprint, spawn_pos: Vec3) -> RigidBodyHandle {
@@ -191,7 +205,6 @@ impl TankSimulation {
             .can_sleep(false)
             .build();
 
-        // Keep collider slightly inset at bottom so suspension rays do the primary ground contact.
         let collider = ColliderBuilder::cuboid(hx, hy, hz)
             .mass(bp.mass_kg())
             .friction(0.4)
@@ -264,14 +277,38 @@ impl TankSimulation {
     pub fn muzzle_pose(&self) -> (Vec3, Vec3) {
         let (pivot_pos, gun_rot) = self.gun_pivot_pose();
         let forward = gun_rot * Vec3::NEG_Z;
-        let muzzle_pos = pivot_pos + forward * (self.blueprint.barrel_length - self.barrel_recoil_offset);
+        let muzzle_pos =
+            pivot_pos + forward * (self.blueprint.barrel_length - self.barrel_recoil_offset);
         (muzzle_pos, forward.normalize())
+    }
+
+    /// Cast a laser rangefinder ray along the current gun barrel axis.
+    pub fn laser_rangefinder(&self, max_range_m: f32) -> Option<(f32, Vec3, Option<String>)> {
+        let (muzzle_pos, muzzle_dir) = self.muzzle_pose();
+        let filter = QueryFilter::default().exclude_rigid_body(self.hull_body);
+        let ray = Ray::new(to_rapier_vec(muzzle_pos), to_rapier_vec(muzzle_dir));
+        let (handle, hit) = self
+            .world
+            .cast_ray_and_get_normal(&ray, max_range_m, true, filter)?;
+        let hit_pos = muzzle_pos + muzzle_dir * hit.time_of_impact;
+        let name = self.collider_metadata.get(&handle).map(|m| m.name.clone());
+        Some((hit.time_of_impact, hit_pos, name))
+    }
+
+    /// Raycast from an arbitrary camera ray to find a world aim point (excluding the player tank).
+    pub fn raycast_world(&self, origin: Vec3, dir: Vec3, max_dist: f32) -> Option<Vec3> {
+        let filter = QueryFilter::default().exclude_rigid_body(self.hull_body);
+        let ray = Ray::new(to_rapier_vec(origin), to_rapier_vec(dir.normalize_or(Vec3::NEG_Z)));
+        let (_handle, hit) = self
+            .world
+            .cast_ray_and_get_normal(&ray, max_dist, true, filter)?;
+        Some(origin + dir.normalize_or(Vec3::NEG_Z) * hit.time_of_impact)
     }
 
     /// Advance the entire simulation by one fixed step (`FIXED_DT`).
     pub fn step(&mut self, input: ControlInput) {
         let dt = FIXED_DT;
-        self.recent_impacts.clear();
+        self.recent_reports.clear();
 
         // 1) Update turret traverse, gun elevation, reload, and recoil return.
         self.update_turret_and_gun(&input, dt);
@@ -284,7 +321,7 @@ impl TankSimulation {
         // 3) Apply ongoing recoil brake force to the hull.
         self.apply_recoil_impulse(dt);
 
-        // 4) Compute raycast suspension, traction, and steering forces for each road wheel.
+        // 4) Compute raycast suspension, drivetrain traction, and steering forces.
         self.apply_suspension_and_tracks(&input, dt);
 
         // 5) Step Rapier rigid body physics.
@@ -294,22 +331,51 @@ impl TankSimulation {
         // 6) Sync wheel world positions for rendering.
         self.sync_wheel_world_positions();
 
-        // 7) Advance ballistic projectiles with continuous raycast hit detection.
+        // 7) Advance ballistic projectiles with continuous raycast & armor resolution.
         self.step_projectiles(dt);
     }
 
     fn update_turret_and_gun(&mut self, input: &ControlInput, dt: f32) {
         let traverse_rad_s = self.blueprint.turret_traverse_deg_s.to_radians();
-        self.turret_yaw_rad += input.turret_yaw_input.clamp(-1.0, 1.0) * traverse_rad_s * dt;
-        // Wrap yaw into [-PI, PI]
-        if self.turret_yaw_rad > std::f32::consts::PI {
-            self.turret_yaw_rad -= TAU;
-        } else if self.turret_yaw_rad < -std::f32::consts::PI {
-            self.turret_yaw_rad += TAU;
+        let elev_rad_s = 18.0_f32.to_radians();
+
+        let manual_active = input.turret_yaw_input.abs() > 0.01 || input.gun_pitch_input.abs() > 0.01;
+
+        if !manual_active && let Some(aim_point) = input.aim_world_point {
+            // Stabilized War Thunder-style tracking toward aim_point
+            let (_, hull_rot) = self.hull_pose();
+            let (turret_pos, _) = self.turret_pose();
+            let to_target_world = (aim_point - turret_pos).normalize_or(Vec3::NEG_Z);
+            let to_target_hull = hull_rot.inverse() * to_target_world;
+
+            // Desired yaw in hull frame (-Z is forward, +yaw is CCW/left -> -X)
+            let desired_yaw = (-to_target_hull.x).atan2(-to_target_hull.z);
+            let yaw_err = wrap_angle(desired_yaw - self.turret_yaw_rad);
+            let max_yaw_step = traverse_rad_s * dt;
+            self.turret_yaw_rad = wrap_angle(
+                self.turret_yaw_rad + yaw_err.clamp(-max_yaw_step, max_yaw_step),
+            );
+
+            // Desired pitch in turret frame
+            let (_, turret_rot) = self.turret_pose();
+            let (pivot_pos, _) = self.gun_pivot_pose();
+            let to_target_gun_world = (aim_point - pivot_pos).normalize_or(Vec3::NEG_Z);
+            let to_target_turret = turret_rot.inverse() * to_target_gun_world;
+            let horiz = (to_target_turret.x * to_target_turret.x
+                + to_target_turret.z * to_target_turret.z)
+                .sqrt()
+                .max(1e-4);
+            let desired_pitch = to_target_turret.y.atan2(horiz);
+            let pitch_err = desired_pitch - self.gun_pitch_rad;
+            let max_pitch_step = elev_rad_s * dt;
+            self.gun_pitch_rad += pitch_err.clamp(-max_pitch_step, max_pitch_step);
+        } else {
+            self.turret_yaw_rad = wrap_angle(
+                self.turret_yaw_rad + input.turret_yaw_input.clamp(-1.0, 1.0) * traverse_rad_s * dt,
+            );
+            self.gun_pitch_rad += input.gun_pitch_input.clamp(-1.0, 1.0) * elev_rad_s * dt;
         }
 
-        let elev_rad_s = 16.0_f32.to_radians();
-        self.gun_pitch_rad += input.gun_pitch_input.clamp(-1.0, 1.0) * elev_rad_s * dt;
         self.gun_pitch_rad = self.gun_pitch_rad.clamp(
             self.blueprint.elevation_min_deg.to_radians(),
             self.blueprint.elevation_max_deg.to_radians(),
@@ -319,35 +385,35 @@ impl TankSimulation {
             self.reload_timer_s = (self.reload_timer_s - dt).max(0.0);
         }
 
-        // Smooth recuperator return for visual barrel recoil.
         if self.barrel_recoil_offset > 0.0 {
-            self.barrel_recoil_offset = (self.barrel_recoil_offset - 1.2 * dt).max(0.0);
+            self.barrel_recoil_offset = (self.barrel_recoil_offset - 1.25 * dt).max(0.0);
         }
     }
 
     fn fire_gun(&mut self) {
         let (muzzle_pos, muzzle_dir) = self.muzzle_pose();
         let hull_vel = self.hull_velocity();
-        let shell_vel = hull_vel + muzzle_dir * self.blueprint.muzzle_velocity_ms;
+        let shell = self.blueprint.shell.clone();
+        let shell_vel = hull_vel + muzzle_dir * shell.muzzle_velocity_ms;
 
         let id = self.next_projectile_id;
         self.next_projectile_id += 1;
 
         self.projectiles.push(ProjectileState {
             id,
+            shell: shell.clone(),
+            origin: muzzle_pos,
             position: muzzle_pos,
             velocity: shell_vel,
-            caliber_mm: self.blueprint.gun_caliber_mm,
-            mass_kg: self.blueprint.shell_mass_kg,
             age_s: 0.0,
+            ricochets: 0,
         });
 
         self.reload_timer_s = self.blueprint.reload_time_s;
         self.barrel_recoil_offset = 0.42;
 
-        // Real recoil impulse: shell momentum * propellant gas factor (~1.75x for modern tank guns).
-        // Spread over 0.12s to model the hydraulic recoil brake, rocking the hull on its suspension.
-        let impulse_mag = self.blueprint.shell_mass_kg * self.blueprint.muzzle_velocity_ms * 1.75;
+        // Real recoil impulse: shell momentum * propellant gas factor (~1.75x).
+        let impulse_mag = shell.mass_kg * shell.muzzle_velocity_ms * 1.75;
         self.recoil_impulse_remaining = -muzzle_dir * impulse_mag;
         self.recoil_time_remaining = 0.12;
         self.recoil_world_offset_local = Vec3::new(
@@ -401,22 +467,29 @@ impl TankSimulation {
         let track_x = self.blueprint.track_center_x();
         let z_positions = self.blueprint.wheel_z_positions();
 
-        // Collect impulses first to avoid borrowing `self.world` mutably during raycasts.
-        let mut impulses: Vec<(Vec3, Vec3)> = Vec::with_capacity(self.wheels.len());
-
         let throttle = input.throttle.clamp(-1.0, 1.0);
         let steer = input.steer.clamp(-1.0, 1.0);
         let max_fwd_ms = self.blueprint.max_speed_kmh / 3.6;
         let max_rev_ms = self.blueprint.max_reverse_kmh / 3.6;
 
-        // Desired track speeds (differential steering + neutral pivot turn).
+        let forward_speed = linvel.dot(hull_forward);
+        let engine_total_force = self.drivetrain.update(
+            forward_speed,
+            throttle,
+            steer,
+            self.blueprint.engine_power_watts(),
+            max_fwd_ms,
+            max_rev_ms,
+            dt,
+        );
+        let max_drive_force_per_wheel = engine_total_force / total_wheels;
+
         let base_target_speed = if throttle >= 0.0 {
             throttle * max_fwd_ms
         } else {
             throttle * max_rev_ms
         };
         let pivot_speed = if throttle.abs() < 0.08 {
-            // Neutral turn in place
             steer * 4.8
         } else {
             steer * base_target_speed.abs().clamp(3.0, 9.0) * 0.75
@@ -425,12 +498,7 @@ impl TankSimulation {
         let left_target_speed = (base_target_speed + pivot_speed).clamp(-max_rev_ms, max_fwd_ms);
         let right_target_speed = (base_target_speed - pivot_speed).clamp(-max_rev_ms, max_fwd_ms);
 
-        let forward_speed = linvel.dot(hull_forward);
-        // Available tractive force from engine power P = F * v (with torque knee at 2.5 m/s).
-        let engine_total_force =
-            self.blueprint.engine_power_watts() / forward_speed.abs().max(2.5);
-        let max_drive_force_per_wheel = (engine_total_force / total_wheels) * 1.15;
-
+        let mut impulses: Vec<(Vec3, Vec3)> = Vec::with_capacity(self.wheels.len());
         let filter = QueryFilter::default().exclude_rigid_body(self.hull_body);
 
         for wheel in &mut self.wheels {
@@ -449,26 +517,20 @@ impl TankSimulation {
                 let contact_point = attach_world - hull_up * dist;
                 let normal = from_rapier_vec(hit.normal).normalize_or(hull_up);
 
-                // Point velocity on the rigid body at contact point.
                 let r = contact_point - com_world;
                 let point_vel = linvel + angvel.cross(r);
-
-                // Compression velocity along hull_up (positive when compressing).
                 let comp_vel = -point_vel.dot(hull_up);
 
-                // Spring + damper force, plus progressive bump-stop near full compression.
                 let mut f_susp = (spring_k * compression + damper_c * comp_vel).max(0.0);
                 if compression > travel * 0.85 {
                     let bump_ratio = (compression - travel * 0.85) / (travel * 0.15);
                     f_susp += spring_k * travel * 1.5 * bump_ratio;
                 }
-                // Safety clamp so extreme drops never explode the solver.
                 let max_susp_force = mass_per_wheel * 9.81 * 7.5;
                 f_susp = f_susp.min(max_susp_force);
 
                 let susp_force_vec = normal * (f_susp * normal.dot(hull_up).clamp(0.25, 1.0));
 
-                // Project hull forward/right onto the contact plane for traction & lateral grip.
                 let track_fwd = (hull_forward - normal * hull_forward.dot(normal))
                     .normalize_or(hull_forward);
                 let track_right =
@@ -477,7 +539,6 @@ impl TankSimulation {
                 let v_long = point_vel.dot(track_fwd);
                 let v_lat = point_vel.dot(track_right);
 
-                // Longitudinal drive / braking force.
                 let target_v = if input.brake {
                     0.0
                 } else if wheel.is_left {
@@ -489,7 +550,6 @@ impl TankSimulation {
                 let mut f_long = if input.brake {
                     -v_long * mass_per_wheel * 8.0
                 } else if throttle.abs() < 0.02 && steer.abs() < 0.02 {
-                    // Rolling resistance when coasting.
                     -v_long * mass_per_wheel * 0.9
                 } else {
                     let speed_err = target_v - v_long;
@@ -497,11 +557,9 @@ impl TankSimulation {
                         .clamp(-max_drive_force_per_wheel, max_drive_force_per_wheel)
                 };
 
-                // Track longitudinal grip limit (steel grousers on dirt/concrete ~0.95).
                 let max_long_grip = f_susp * 1.05;
                 f_long = f_long.clamp(-max_long_grip, max_long_grip);
 
-                // Lateral friction: strong grip in straight driving, slightly relaxed during neutral pivot.
                 let lat_mu = if throttle.abs() < 0.08 && steer.abs() > 0.1 {
                     0.48
                 } else {
@@ -548,10 +606,9 @@ impl TankSimulation {
                 continue;
             }
 
-            // Simple quadratic aerodynamic drag (realistic order of magnitude for APFSDS).
             let speed = proj.velocity.length();
-            let drag_coeff = 0.00018;
-            let drag_accel = -proj.velocity * (drag_coeff * speed);
+            let drag_k = proj.shell.drag_factor();
+            let drag_accel = -proj.velocity * (drag_k * speed);
             let next_vel = proj.velocity + (gravity + drag_accel) * dt;
             let displacement = (proj.velocity + next_vel) * 0.5 * dt;
             let dist = displacement.length();
@@ -565,18 +622,34 @@ impl TankSimulation {
                     let hit_pos = proj.position + dir * hit.time_of_impact;
                     let normal = from_rapier_vec(hit.normal).normalize_or(Vec3::Y);
                     let meta = self.collider_metadata.get(&hit_handle);
-                    let hit_target = meta
-                        .map(|(kind, _)| *kind == ObstacleKind::TargetPlate)
-                        .unwrap_or(false);
-                    let target_name = meta.map(|(_, name)| name.clone());
+                    let target_name = meta
+                        .map(|m| m.name.clone())
+                        .unwrap_or_else(|| "Terrain".into());
+                    let armor = meta.and_then(|m| m.armor);
+                    let travel_dist = hit_pos.distance(proj.origin);
 
-                    self.recent_impacts.push(ImpactEvent {
-                        position: hit_pos,
+                    let report = resolve_impact(
+                        &proj.shell,
+                        proj.velocity,
+                        hit_pos,
                         normal,
-                        speed_ms: speed,
-                        hit_target,
+                        travel_dist,
                         target_name,
-                    });
+                        armor,
+                    );
+
+                    let did_ricochet =
+                        report.outcome == PenetrationOutcome::Ricochet && proj.ricochets < 2;
+                    self.recent_reports.push(report);
+
+                    if did_ricochet {
+                        // Reflect velocity across normal with energy loss and keep flying!
+                        let reflected = proj.velocity - 2.0 * proj.velocity.dot(normal) * normal;
+                        proj.velocity = reflected * 0.65;
+                        proj.position = hit_pos + normal * 0.15;
+                        proj.ricochets += 1;
+                        alive.push(proj);
+                    }
                     continue;
                 }
             }
@@ -595,11 +668,12 @@ impl TankSimulation {
         let speed_kmh = vel.dot(fwd) * 3.6;
 
         let grounded_wheels = self.wheels.iter().filter(|w| w.grounded).count();
-        let (yaw_y, pitch_x, roll_z) = rot.to_euler(glam::EulerRot::YXZ);
-        let _ = yaw_y;
+        let (_yaw_y, pitch_x, roll_z) = rot.to_euler(glam::EulerRot::YXZ);
 
         TankTelemetry {
             speed_kmh,
+            rpm: self.drivetrain.rpm,
+            gear_label: self.drivetrain.gear_label(),
             grounded_wheels,
             total_wheels: self.wheels.len(),
             turret_yaw_deg: self.turret_yaw_rad.to_degrees(),
@@ -610,6 +684,16 @@ impl TankSimulation {
             hull_roll_deg: roll_z.to_degrees(),
         }
     }
+}
+
+fn wrap_angle(mut a: f32) -> f32 {
+    while a > PI {
+        a -= TAU;
+    }
+    while a < -PI {
+        a += TAU;
+    }
+    a
 }
 
 fn to_rapier_vec(v: Vec3) -> Vector {

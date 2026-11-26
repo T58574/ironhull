@@ -1,6 +1,10 @@
+use std::path::Path;
+
 use serde::{Deserialize, Serialize};
 
-/// Editable tank parameters for the MVP tank builder.
+use crate::ballistics::ShellBlueprint;
+
+/// Editable tank parameters for the tank builder.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TankBlueprint {
     pub name: String,
@@ -36,11 +40,13 @@ pub struct TankBlueprint {
 
     pub gun_caliber_mm: f32,
     pub barrel_length: f32,
-    pub muzzle_velocity_ms: f32,
-    pub shell_mass_kg: f32,
     pub reload_time_s: f32,
     pub elevation_min_deg: f32,
     pub elevation_max_deg: f32,
+
+    /// Loaded main gun shell design.
+    #[serde(default)]
+    pub shell: ShellBlueprint,
 }
 
 impl Default for TankBlueprint {
@@ -73,19 +79,26 @@ impl TankBlueprint {
             turret_width: 2.5,
             turret_height: 0.72,
             turret_offset_z: -0.25,
-            turret_traverse_deg_s: 36.0,
+            turret_traverse_deg_s: 38.0,
 
             gun_caliber_mm: 125.0,
             barrel_length: 5.4,
-            muzzle_velocity_ms: 1700.0,
-            shell_mass_kg: 7.1,
             reload_time_s: 3.5,
             elevation_min_deg: -7.0,
             elevation_max_deg: 18.0,
+            shell: ShellBlueprint::apfsds_125mm(),
         }
     }
 
     pub fn light_tank() -> Self {
+        let mut shell = ShellBlueprint::apfsds_125mm();
+        shell.name = "M900 105mm APFSDS".into();
+        shell.caliber_mm = 105.0;
+        shell.rod_diameter_mm = 22.0;
+        shell.rod_length_mm = 540.0;
+        shell.mass_kg = 3.9;
+        shell.muzzle_velocity_ms = 1520.0;
+
         Self {
             name: "LT-24 Recon".to_string(),
             hull_length: 5.8,
@@ -112,15 +125,23 @@ impl TankBlueprint {
 
             gun_caliber_mm: 105.0,
             barrel_length: 4.8,
-            muzzle_velocity_ms: 1500.0,
-            shell_mass_kg: 5.8,
             reload_time_s: 2.8,
             elevation_min_deg: -10.0,
             elevation_max_deg: 22.0,
+            shell,
         }
     }
 
     pub fn heavy_tank() -> Self {
+        let mut shell = ShellBlueprint::apfsds_125mm();
+        shell.name = "DM73 130mm DU APFSDS".into();
+        shell.material = crate::ballistics::PenetratorMaterial::DepletedUranium;
+        shell.caliber_mm = 130.0;
+        shell.rod_diameter_mm = 27.0;
+        shell.rod_length_mm = 780.0;
+        shell.mass_kg = 6.8;
+        shell.muzzle_velocity_ms = 1820.0;
+
         Self {
             name: "HT-68 Breakthrough".to_string(),
             hull_length: 7.5,
@@ -143,15 +164,14 @@ impl TankBlueprint {
             turret_width: 2.9,
             turret_height: 0.85,
             turret_offset_z: -0.35,
-            turret_traverse_deg_s: 24.0,
+            turret_traverse_deg_s: 26.0,
 
             gun_caliber_mm: 130.0,
             barrel_length: 6.2,
-            muzzle_velocity_ms: 1800.0,
-            shell_mass_kg: 9.5,
-            reload_time_s: 5.0,
+            reload_time_s: 4.8,
             elevation_min_deg: -6.0,
             elevation_max_deg: 16.0,
+            shell,
         }
     }
 
@@ -182,12 +202,27 @@ impl TankBlueprint {
 
         self.gun_caliber_mm = self.gun_caliber_mm.clamp(30.0, 180.0);
         self.barrel_length = self.barrel_length.clamp(2.0, 8.5);
-        self.muzzle_velocity_ms = self.muzzle_velocity_ms.clamp(400.0, 2200.0);
-        self.shell_mass_kg = self.shell_mass_kg.clamp(0.5, 40.0);
         self.reload_time_s = self.reload_time_s.clamp(0.5, 15.0);
         self.elevation_min_deg = self.elevation_min_deg.clamp(-15.0, 0.0);
         self.elevation_max_deg = self.elevation_max_deg.clamp(5.0, 45.0);
+
+        self.shell.caliber_mm = self.gun_caliber_mm;
+        self.shell = self.shell.sanitized();
         self
+    }
+
+    pub fn save_to_file(&self, path: impl AsRef<Path>) -> Result<(), String> {
+        if let Some(parent) = path.as_ref().parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let json = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
+        std::fs::write(path, json).map_err(|e| e.to_string())
+    }
+
+    pub fn load_from_file(path: impl AsRef<Path>) -> Result<Self, String> {
+        let raw = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+        let bp: Self = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+        Ok(bp.sanitized())
     }
 
     pub fn mass_kg(&self) -> f32 {
@@ -209,7 +244,7 @@ impl TankBlueprint {
 
     /// Longitudinal positions of road wheels along hull (-Z is forward).
     pub fn wheel_z_positions(&self) -> Vec<f32> {
-        let span = (self.hull_length * 0.76).max(2.0);
+        let span = (self.hull_length * 0.72).max(2.0);
         let n = self.wheels_per_side.max(2);
         (0..n)
             .map(|i| {
