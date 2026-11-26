@@ -127,7 +127,7 @@ fn setup_scene(
     commands.spawn((
         DirectionalLight {
             illuminance: 22_000.0,
-            shadows_enabled: true,
+            shadow_maps_enabled: true,
             ..default()
         },
         Transform::from_xyz(35.0, 55.0, 30.0).looking_at(Vec3::ZERO, Vec3::Y),
@@ -465,11 +465,11 @@ fn step_simulation(
 ) {
     let ui_wants_keyboard = contexts
         .ctx_mut()
-        .map(|ctx| ctx.wants_keyboard_input())
+        .map(|ctx| ctx.egui_wants_keyboard_input())
         .unwrap_or(false);
     let ui_wants_pointer = contexts
         .ctx_mut()
-        .map(|ctx| ctx.wants_pointer_input())
+        .map(|ctx| ctx.egui_wants_pointer_input())
         .unwrap_or(false);
 
     if !ui_wants_keyboard && keys.just_pressed(KeyCode::Backspace) {
@@ -662,7 +662,7 @@ fn update_camera(
 ) {
     let ui_wants_pointer = contexts
         .ctx_mut()
-        .map(|ctx| ctx.wants_pointer_input())
+        .map(|ctx| ctx.egui_wants_pointer_input())
         .unwrap_or(false);
 
     if !ui_wants_pointer {
@@ -700,10 +700,12 @@ fn ui_system(
     let ctx = contexts.ctx_mut()?;
     let tel = sim_res.sim.telemetry();
 
-    // Left panel: Tank Builder
-    egui::SidePanel::left("tank_builder_panel")
+    // Left floating panel: Tank Builder
+    egui::Window::new("Tank Builder (MVP)")
+        .anchor(egui::Align2::LEFT_TOP, [12.0, 12.0])
         .default_width(305.0)
         .resizable(true)
+        .collapsible(true)
         .show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.heading("Tank Builder (MVP)");
