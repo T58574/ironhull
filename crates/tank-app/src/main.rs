@@ -1790,7 +1790,7 @@ fn draw_xray_hit_camera(ctx: &egui::Context, rep: &ShotReport, elapsed: f32) {
                     [hit_pt, exit_pt],
                     egui::Stroke::new(2.0, egui::Color32::from_rgb(255, 130, 50)),
                 );
-                for i in -3..=3 {
+                for i in -3_i32..=3 {
                     let spread = (i as f32) * 0.14;
                     let len = (82.0 - (i.abs() as f32) * 9.0) * spall_t;
                     let end = exit_pt + egui::vec2(spread.cos(), spread.sin()) * len;
