@@ -1,0 +1,10 @@
+[package]
+name = "tank-app"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+tank-core = { path = "../tank-core" }
+bevy = { version = "0.20", default-features = true }
+bevy_egui = "0.43"
+glam = "0.30"
