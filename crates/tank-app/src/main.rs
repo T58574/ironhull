@@ -1172,7 +1172,7 @@ fn sync_audio_and_graphics(
     mut images: ResMut<Assets<Image>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut sun_q: Query<&mut DirectionalLight, With<SunLightMarker>>,
-    engine_q: Query<&AudioSink, With<EngineAudioMarker>>,
+    engine_q: Query<&mut AudioSink, With<EngineAudioMarker>>,
 ) {
     // Update sun shadows toggle
     if let Ok(mut sun) = sun_q.single_mut() {
@@ -1183,10 +1183,10 @@ fn sync_audio_and_graphics(
     if settings.camo_dirty {
         settings.camo_dirty = false;
         let new_tex = generate_armor_texture(&mut images, settings.camo);
-        if let Some(m) = materials.get_mut(&shared.hull_mat) {
+        if let Some(mut m) = materials.get_mut(&shared.hull_mat) {
             m.base_color_texture = Some(new_tex.clone());
         }
-        if let Some(m) = materials.get_mut(&shared.turret_mat) {
+        if let Some(mut m) = materials.get_mut(&shared.turret_mat) {
             m.base_color_texture = Some(new_tex);
         }
     }

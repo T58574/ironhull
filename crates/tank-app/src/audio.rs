@@ -57,12 +57,12 @@ pub fn play_one_shot(commands: &mut Commands, handle: Handle<AudioSource>, volum
 }
 
 pub fn update_engine_audio(
-    sink_q: Query<&AudioSink, With<EngineAudioMarker>>,
+    mut sink_q: Query<&mut AudioSink, With<EngineAudioMarker>>,
     rpm: f32,
     throttle_abs: f32,
     volume_setting: f32,
 ) {
-    if let Ok(sink) = sink_q.single() {
+    if let Ok(mut sink) = sink_q.single_mut() {
         let rpm_norm = ((rpm - 750.0) / (2600.0 - 750.0)).clamp(0.0, 1.0);
         let speed = 0.72 + rpm_norm * 0.95;
         let vol = volume_setting * (0.35 + rpm_norm * 0.45 + throttle_abs * 0.20);
