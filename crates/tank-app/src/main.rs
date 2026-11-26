@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::f32::consts::TAU;
+use std::f32::consts::{FRAC_PI_2, PI, TAU};
 use std::path::PathBuf;
 
 use bevy::input::mouse::{AccumulatedMouseMotion, AccumulatedMouseScroll};
@@ -33,7 +33,7 @@ fn main() {
                 step_simulation,
                 sync_tank_visuals,
                 sync_projectiles_and_effects,
-                project_gun_reticle,
+                project_reticles,
             )
                 .chain(),
         )
@@ -46,15 +46,19 @@ struct SimResource {
     sim: TankSimulation,
     accumulator: f32,
     last_report: Option<ShotReport>,
+    hit_cam_timer: f32,
+    hit_cam_elapsed: f32,
     shots_fired: u32,
     penetrations: u32,
     ricochets: u32,
     lrf_distance: Option<f32>,
     lrf_target: Option<String>,
+    /// World point the user's independent aim circle is pointing at.
     aim_world_point: Option<Vec3>,
-    /// Projected viewport position (logical px) of where the actual gun barrel is pointing.
+    /// Screen position of the independent War Thunder mouse-aim circle.
+    aim_screen_pos: Option<Vec2>,
+    /// Screen position of where the physical gun barrel is pointing.
     gun_screen_pos: Option<Vec2>,
-    /// Suppress firing on the exact frame we click to lock the cursor.
     suppress_fire_frame: bool,
 }
 
@@ -75,14 +79,19 @@ enum RebuildAction {
 
 #[derive(Resource)]
 struct CameraRig {
-    yaw: f32,
-    pitch: f32,
+    /// Independent mouse-aim direction (moves immediately with mouse).
+    aim_yaw: f32,
+    aim_pitch: f32,
+    /// Camera orbit direction (smoothly lags behind aim_yaw/aim_pitch, or moves freely on C).
+    cam_yaw: f32,
+    cam_pitch: f32,
     distance: f32,
     focus: Vec3,
     sniper_mode: bool,
     sniper_fov_deg: f32,
     tp_zoom_active: bool,
     cursor_locked: bool,
+    free_look_active: bool,
 }
 
 #[derive(Resource)]
@@ -213,7 +222,7 @@ fn setup_scene(
             emissive: LinearRgba::new(18.0, 10.0, 2.2, 1.0),
             ..default()
         }),
-        impact_mesh: meshes.add(Sphere::new(0.16)),
+        impact_mesh: meshes.add(Sphere::new(0.15)),
         impact_pen_mat: materials.add(StandardMaterial {
             base_color: Color::srgb(0.95, 0.32, 0.12),
             emissive: LinearRgba::new(8.0, 2.2, 0.5, 1.0),
@@ -237,7 +246,6 @@ fn setup_scene(
         }),
     };
 
-    // Proving ground obstacles with muted, realistic industrial tones
     let ground_mat = materials.add(StandardMaterial {
         base_color: Color::srgb(0.38, 0.39, 0.33),
         perceptual_roughness: 0.96,
@@ -295,7 +303,6 @@ fn setup_scene(
         ));
     }
 
-    // Ground distance grid strips (10m spacing)
     let grid_mat = materials.add(StandardMaterial {
         base_color: Color::srgb(0.33, 0.34, 0.29),
         perceptual_roughness: 0.98,
@@ -319,15 +326,20 @@ fn setup_scene(
 
     spawn_tank_visuals(&mut commands, &mut meshes, &shared, &sim);
 
+    // War Thunder third-person framing: closer & higher over the engine deck so the tank sits in
+    // the lower portion of the viewport and the aim circle floats cleanly above the turret.
     let rig = CameraRig {
-        yaw: 0.0,
-        pitch: 0.20,
-        distance: 11.5,
-        focus: Vec3::new(0.0, 1.5, 0.0),
+        aim_yaw: 0.0,
+        aim_pitch: 0.02,
+        cam_yaw: 0.0,
+        cam_pitch: 0.16,
+        distance: 8.2,
+        focus: Vec3::new(0.0, 2.75, 0.0),
         sniper_mode: false,
         sniper_fov_deg: 15.0,
         tp_zoom_active: false,
         cursor_locked: false,
+        free_look_active: false,
     };
     commands.spawn((
         Camera3d::default(),
@@ -335,7 +347,7 @@ fn setup_scene(
             fov: 60.0_f32.to_radians(),
             ..default()
         }),
-        Transform::from_xyz(0.0, 4.5, 11.0).looking_at(rig.focus, Vec3::Y),
+        Transform::from_xyz(0.0, 4.1, 8.2).looking_at(rig.focus, Vec3::Y),
     ));
 
     let saved_files = list_saved_blueprints();
@@ -352,12 +364,15 @@ fn setup_scene(
         sim,
         accumulator: 0.0,
         last_report: None,
+        hit_cam_timer: 0.0,
+        hit_cam_elapsed: 0.0,
         shots_fired: 0,
         penetrations: 0,
         ricochets: 0,
         lrf_distance: None,
         lrf_target: None,
         aim_world_point: None,
+        aim_screen_pos: None,
         gun_screen_pos: None,
         suppress_fire_frame: false,
     });
@@ -382,7 +397,6 @@ fn handle_cursor_mode(
         .map(|ctx| ctx.egui_wants_keyboard_input())
         .unwrap_or(false);
 
-    // Release cursor for UI with Escape or LeftAlt
     if rig.cursor_locked
         && (keys.just_pressed(KeyCode::Escape) || keys.just_pressed(KeyCode::AltLeft))
     {
@@ -392,7 +406,6 @@ fn handle_cursor_mode(
         return;
     }
 
-    // Lock cursor for War Thunder mouse-aim when clicking on the 3D viewport
     if !rig.cursor_locked && !ui_wants_pointer && mouse_buttons.just_pressed(MouseButton::Left) {
         rig.cursor_locked = true;
         cursor_options.grab_mode = CursorGrabMode::Locked;
@@ -401,17 +414,14 @@ fn handle_cursor_mode(
         return;
     }
 
-    // Toggle gunner sight with LeftShift (War Thunder default) or V
     if !ui_wants_keyboard
         && (keys.just_pressed(KeyCode::ShiftLeft) || keys.just_pressed(KeyCode::KeyV))
     {
         rig.sniper_mode = !rig.sniper_mode;
         if rig.sniper_mode {
-            // Align sight yaw/pitch with current barrel direction on entry
-            let (_, muzzle_dir) = sim_res.sim.muzzle_pose();
-            let dir = to_bevy_vec(muzzle_dir).normalize_or(Vec3::NEG_Z);
-            rig.yaw = (-dir.x).atan2(-dir.z);
-            rig.pitch = (-dir.y).asin().clamp(-0.35, 0.25);
+            // Snap optical sight to current aim direction
+            rig.cam_yaw = rig.aim_yaw;
+            rig.cam_pitch = rig.aim_pitch;
         }
     }
 }
@@ -467,7 +477,7 @@ fn spawn_tank_visuals(
                         Mesh3d(end_wheel_mesh.clone()),
                         MeshMaterial3d(shared.wheel_hub_mat.clone()),
                         Transform::from_xyz(side * track_x, end_y, z_pos)
-                            .with_rotation(Quat::from_rotation_z(std::f32::consts::FRAC_PI_2)),
+                            .with_rotation(Quat::from_rotation_z(FRAC_PI_2)),
                     ));
                 }
             }
@@ -515,13 +525,13 @@ fn spawn_tank_visuals(
                 Mesh3d(barrel_mesh),
                 MeshMaterial3d(shared.barrel_mat.clone()),
                 Transform::from_xyz(0.0, 0.0, -bp.barrel_length * 0.5)
-                    .with_rotation(Quat::from_rotation_x(std::f32::consts::FRAC_PI_2)),
+                    .with_rotation(Quat::from_rotation_x(FRAC_PI_2)),
             ));
             parent.spawn((
                 Mesh3d(fume_extractor_mesh),
                 MeshMaterial3d(shared.turret_mat.clone()),
                 Transform::from_xyz(0.0, 0.0, -bp.barrel_length * 0.45)
-                    .with_rotation(Quat::from_rotation_x(std::f32::consts::FRAC_PI_2)),
+                    .with_rotation(Quat::from_rotation_x(FRAC_PI_2)),
             ));
         });
 
@@ -544,7 +554,7 @@ fn spawn_tank_visuals(
                 parent.spawn((
                     Mesh3d(wheel_mesh.clone()),
                     MeshMaterial3d(shared.wheel_mat.clone()),
-                    Transform::from_rotation(Quat::from_rotation_z(std::f32::consts::FRAC_PI_2)),
+                    Transform::from_rotation(Quat::from_rotation_z(FRAC_PI_2)),
                 ));
                 parent.spawn((
                     Mesh3d(hub_bar_mesh.clone()),
@@ -597,6 +607,7 @@ fn handle_rebuild_requests(
             }
             sim_res.sim.projectiles.clear();
             sim_res.last_report = None;
+            sim_res.hit_cam_timer = 0.0;
         }
     }
     builder.draft = sim_res.sim.blueprint.clone();
@@ -623,24 +634,54 @@ fn update_camera_and_aim(
         .map(|ctx| ctx.egui_wants_keyboard_input())
         .unwrap_or(false);
 
-    // Mouse look: active continuously when cursor is locked, or via RMB drag when unlocked
-    let look_active = rig.cursor_locked || (!ui_wants_pointer && mouse_buttons.pressed(MouseButton::Right));
+    let dt = time.delta_secs().min(0.05);
+    let free_look = !ui_wants_keyboard && keys.pressed(KeyCode::KeyC);
+    rig.free_look_active = free_look;
+
+    let look_active =
+        rig.cursor_locked || (!ui_wants_pointer && mouse_buttons.pressed(MouseButton::Right));
+
     if look_active {
         let sens = if rig.sniper_mode {
-            // Scale sensitivity with optical zoom so fine aiming feels crisp
-            0.0024 * (rig.sniper_fov_deg / 15.0)
+            0.0022 * (rig.sniper_fov_deg / 15.0)
         } else if rig.tp_zoom_active {
-            0.0028
+            0.0024
         } else {
-            0.0042
+            0.0036
         };
-        rig.yaw -= mouse_motion.delta.x * sens;
-        let pitch_min = if rig.sniper_mode { -0.35 } else { -0.10 };
-        let pitch_max = if rig.sniper_mode { 0.25 } else { 1.15 };
-        rig.pitch = (rig.pitch + mouse_motion.delta.y * sens).clamp(pitch_min, pitch_max);
+        let dx = -mouse_motion.delta.x * sens;
+        let dy = mouse_motion.delta.y * sens;
+
+        if free_look {
+            // Holding C orbits the camera freely around the tank while leaving aim_yaw/aim_pitch locked!
+            rig.cam_yaw = wrap_angle(rig.cam_yaw + dx);
+            rig.cam_pitch = (rig.cam_pitch + dy).clamp(-0.08, 1.15);
+        } else {
+            // War Thunder mouse-aim: the aim circle moves IMMEDIATELY with the mouse!
+            rig.aim_yaw = wrap_angle(rig.aim_yaw + dx);
+            let aim_min = if rig.sniper_mode { -0.32 } else { -0.22 };
+            let aim_max = if rig.sniper_mode { 0.25 } else { 0.42 };
+            rig.aim_pitch = (rig.aim_pitch + dy).clamp(aim_min, aim_max);
+        }
     }
 
-    // RMB zoom when cursor is locked (War Thunder style)
+    // Camera smoothly follows the independent aim circle when not holding C
+    if !free_look {
+        let yaw_diff = wrap_angle(rig.aim_yaw - rig.cam_yaw);
+        let follow_rate = if rig.sniper_mode { 22.0 } else { 7.5 };
+        let k = (1.0 - (-follow_rate * dt).exp()).clamp(0.0, 1.0);
+        rig.cam_yaw = wrap_angle(rig.cam_yaw + yaw_diff * k);
+
+        // In 3rd person, camera stays slightly elevated above the aim angle for clear over-turret view
+        let target_cam_pitch = if rig.sniper_mode {
+            rig.aim_pitch
+        } else {
+            (rig.aim_pitch + 0.14).clamp(0.02, 0.95)
+        };
+        rig.cam_pitch += (target_cam_pitch - rig.cam_pitch) * k;
+    }
+
+    // RMB zoom when cursor is locked
     if rig.cursor_locked {
         if rig.sniper_mode {
             if mouse_buttons.just_pressed(MouseButton::Right) {
@@ -658,75 +699,64 @@ fn update_camera_and_aim(
             rig.sniper_fov_deg =
                 (rig.sniper_fov_deg - mouse_scroll.delta.y * 1.8).clamp(5.0, 26.0);
         } else {
-            rig.distance = (rig.distance - mouse_scroll.delta.y * 1.0).clamp(5.5, 36.0);
+            rig.distance = (rig.distance - mouse_scroll.delta.y * 0.9).clamp(5.0, 22.0);
         }
     }
+
+    // Compute world aim point from independent (aim_yaw, aim_pitch)
+    let (turret_pos, _) = sim_res.sim.turret_pose();
+    let aim_rot = Quat::from_euler(EulerRot::YXZ, rig.aim_yaw, -rig.aim_pitch, 0.0);
+    let aim_dir = (aim_rot * Vec3::NEG_Z).normalize();
+    let ray_origin_g = turret_pos + glam::Vec3::new(0.0, 0.7, 0.0);
+    let aim_dir_g = glam::Vec3::new(aim_dir.x, aim_dir.y, aim_dir.z);
+    let world_aim = sim_res
+        .sim
+        .raycast_world(ray_origin_g, aim_dir_g, 600.0)
+        .unwrap_or(ray_origin_g + aim_dir_g * 300.0);
+    sim_res.aim_world_point = Some(to_bevy_vec(world_aim));
 
     let Ok((mut cam_tf, mut proj)) = cam_q.single_mut() else {
         return;
     };
 
-    let free_look = !ui_wants_keyboard && keys.pressed(KeyCode::KeyC);
-
     if rig.sniper_mode {
-        // Gunner optical sight positioned at turret mantlet, rotated by user mouse aim
         let (pivot_pos, turret_rot) = sim_res.sim.gun_pivot_pose();
-        let sight_origin = to_bevy_vec(pivot_pos) + to_bevy_quat(turret_rot) * Vec3::new(0.45, 0.28, -0.55);
-        let aim_rot = Quat::from_euler(EulerRot::YXZ, rig.yaw, -rig.pitch, 0.0);
+        let sight_origin =
+            to_bevy_vec(pivot_pos) + to_bevy_quat(turret_rot) * Vec3::new(0.45, 0.28, -0.55);
+        let sight_rot = Quat::from_euler(EulerRot::YXZ, rig.cam_yaw, -rig.cam_pitch, 0.0);
         cam_tf.translation = sight_origin;
-        cam_tf.rotation = aim_rot;
+        cam_tf.rotation = sight_rot;
 
         if let Projection::Perspective(p) = &mut *proj {
             p.fov = rig.sniper_fov_deg.to_radians();
         }
-
-        if !free_look {
-            let dir = (aim_rot * Vec3::NEG_Z).normalize();
-            let origin_g = glam::Vec3::new(sight_origin.x, sight_origin.y, sight_origin.z);
-            let dir_g = glam::Vec3::new(dir.x, dir.y, dir.z);
-            let hit = sim_res
-                .sim
-                .raycast_world(origin_g, dir_g, 600.0)
-                .unwrap_or(origin_g + dir_g * 300.0);
-            sim_res.aim_world_point = Some(to_bevy_vec(hit));
-        }
     } else {
-        // 3rd person War Thunder orbital camera
+        // War Thunder over-the-turret framing:
+        // Focus point sits above the turret roof so the tank occupies the lower half of the screen.
         let (hull_pos, _) = sim_res.sim.hull_pose();
-        let target_focus = to_bevy_vec(hull_pos) + Vec3::new(0.0, 1.55, 0.0);
-        let lerp_t = (1.0 - (-10.0 * time.delta_secs()).exp()).clamp(0.0, 1.0);
+        let bp = &sim_res.sim.blueprint;
+        let focus_y = if free_look {
+            bp.hull_height * 0.6 + 0.8
+        } else {
+            bp.hull_height + bp.turret_height + 0.95
+        };
+        let target_focus = to_bevy_vec(hull_pos) + Vec3::new(0.0, focus_y, 0.0);
+        let lerp_t = (1.0 - (-12.0 * dt).exp()).clamp(0.0, 1.0);
         rig.focus = rig.focus.lerp(target_focus, lerp_t);
 
         let offset = Vec3::new(
-            rig.distance * rig.pitch.cos() * rig.yaw.sin(),
-            rig.distance * rig.pitch.sin(),
-            rig.distance * rig.pitch.cos() * rig.yaw.cos(),
+            rig.distance * rig.cam_pitch.cos() * rig.cam_yaw.sin(),
+            rig.distance * rig.cam_pitch.sin(),
+            rig.distance * rig.cam_pitch.cos() * rig.cam_yaw.cos(),
         );
         cam_tf.translation = rig.focus + offset;
         cam_tf.look_at(rig.focus, Vec3::Y);
 
-        let target_fov = if rig.tp_zoom_active { 32.0 } else { 60.0 };
+        let target_fov = if rig.tp_zoom_active { 30.0 } else { 58.0 };
         if let Projection::Perspective(p) = &mut *proj {
             let current = p.fov.to_degrees();
-            let next = current + (target_fov - current) * (12.0 * time.delta_secs()).min(1.0);
+            let next = current + (target_fov - current) * (12.0 * dt).min(1.0);
             p.fov = next.to_radians();
-        }
-
-        // Update turret aim point continuously unless holding C (free look) or unlocked
-        if rig.cursor_locked && !free_look {
-            let cam_dir = (cam_tf.rotation * Vec3::NEG_Z).normalize();
-            let origin_g = glam::Vec3::new(
-                cam_tf.translation.x,
-                cam_tf.translation.y,
-                cam_tf.translation.z,
-            );
-            let dir_g = glam::Vec3::new(cam_dir.x, cam_dir.y, cam_dir.z);
-            let ray_start = origin_g + dir_g * (rig.distance * 0.65);
-            let hit = sim_res
-                .sim
-                .raycast_world(ray_start, dir_g, 600.0)
-                .unwrap_or(ray_start + dir_g * 300.0);
-            sim_res.aim_world_point = Some(to_bevy_vec(hit));
         }
     }
 }
@@ -768,7 +798,6 @@ fn step_simulation(
         }
         input.brake = keys.pressed(KeyCode::KeyB);
 
-        // Optional manual turret override with arrow keys
         if keys.pressed(KeyCode::ArrowLeft) {
             input.turret_yaw_input += 1.0;
         }
@@ -797,6 +826,10 @@ fn step_simulation(
 
     let dt = time.delta_secs().min(0.05);
     sim_res.accumulator += dt;
+    if sim_res.hit_cam_timer > 0.0 {
+        sim_res.hit_cam_timer = (sim_res.hit_cam_timer - dt).max(0.0);
+        sim_res.hit_cam_elapsed += dt;
+    }
 
     let mut steps = 0;
     let mut fire_pending = input.fire;
@@ -873,6 +906,10 @@ fn step_simulation(
                 }
             }
 
+            if rep.armor_label.is_some() {
+                sim_res.hit_cam_timer = 5.5;
+                sim_res.hit_cam_elapsed = 0.0;
+            }
             sim_res.last_report = Some(rep);
         }
 
@@ -889,20 +926,27 @@ fn step_simulation(
     }
 }
 
-fn project_gun_reticle(
+fn project_reticles(
     mut sim_res: ResMut<SimResource>,
     cam_q: Query<(&Camera, &GlobalTransform), With<Camera3d>>,
 ) {
     let Ok((camera, cam_gtf)) = cam_q.single() else {
         return;
     };
+
+    // Project independent mouse-aim point to screen
+    sim_res.aim_screen_pos = sim_res
+        .aim_world_point
+        .and_then(|pt| camera.world_to_viewport(cam_gtf, pt).ok());
+
+    // Project physical gun barrel intersection to screen
     let (muzzle_pos, muzzle_dir) = sim_res.sim.muzzle_pose();
-    let world_point = if let Some((_dist, hit_pos, _)) = sim_res.sim.laser_rangefinder(600.0) {
+    let gun_world = if let Some((_dist, hit_pos, _)) = sim_res.sim.laser_rangefinder(600.0) {
         to_bevy_vec(hit_pos)
     } else {
         to_bevy_vec(muzzle_pos + muzzle_dir * 300.0)
     };
-    sim_res.gun_screen_pos = camera.world_to_viewport(cam_gtf, world_point).ok();
+    sim_res.gun_screen_pos = camera.world_to_viewport(cam_gtf, gun_world).ok();
 }
 
 fn sync_tank_visuals(
@@ -1094,45 +1138,44 @@ fn ui_system(
     let ctx = contexts.ctx_mut()?;
     let tel = sim_res.sim.telemetry();
 
-    // Realistic War Thunder gun sight / 3rd-person reticle
+    // 1) Reticle (optical ring sight on Shift, or clean War Thunder independent circle in 3rd person)
     if rig.sniper_mode {
         draw_optical_ring_sight(ctx, &sim_res, &rig);
     } else {
         draw_third_person_reticle(ctx, &sim_res, &rig);
     }
 
-    // Subtle top-center mode hint when cursor is unlocked
-    if !rig.cursor_locked {
-        let rect = ctx.content_rect();
-        let painter = ctx.layer_painter(egui::LayerId::new(
-            egui::Order::Foreground,
-            egui::Id::new("mode_hint"),
-        ));
-        painter.text(
-            egui::pos2(rect.center().x, 18.0),
-            egui::Align2::CENTER_CENTER,
-            "CLICK 3D VIEW FOR MOUSE AIM  |  ESC / ALT: CURSOR  |  SHIFT: GUNNER SIGHT",
-            egui::FontId::monospace(12.0),
-            egui::Color32::from_rgba_unmultiplied(235, 238, 240, 210),
-        );
+    // 2) Bottom-left minimal War Thunder vehicle status (hull/turret indicator + gear/rpm/speed)
+    if !rig.sniper_mode {
+        draw_bottom_left_status(ctx, &sim_res, &tel);
     }
 
-    // Left floating panel: Tank & Shell Builder (hidden automatically in locked combat mode)
+    // 3) Top-right X-Ray Hit Camera (War Thunder style) after hitting an armor plate
+    if sim_res.hit_cam_timer > 0.0
+        && let Some(rep) = &sim_res.last_report
+    {
+        draw_xray_hit_camera(ctx, rep, sim_res.hit_cam_elapsed);
+    }
+
+    // 4) Tank & Shell Builder panel only when cursor is unlocked (Esc / Alt)
     if !rig.cursor_locked {
         egui::Window::new("Tank & Shell Builder")
             .anchor(egui::Align2::LEFT_TOP, [10.0, 10.0])
-            .default_width(305.0)
+            .default_width(300.0)
             .resizable(true)
             .collapsible(true)
             .show(ctx, |ui| {
-                ui.checkbox(&mut builder.show_builder, "Show Editor");
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut builder.show_builder, "Show");
+                    ui.small("Click 3D view to drive/aim (Esc: UI)");
+                });
                 if !builder.show_builder {
                     return;
                 }
                 ui.separator();
 
                 egui::ScrollArea::vertical()
-                    .max_height(620.0)
+                    .max_height(560.0)
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.label("Name:");
@@ -1321,17 +1364,10 @@ fn ui_system(
                                 .estimate_penetration_mm(d.shell.muzzle_velocity_ms, 0.0);
                             let v1000 = d.shell.velocity_at_distance(1000.0);
                             let pen1000 = d.shell.estimate_penetration_mm(v1000, 0.0);
-                            let pen60 = d
-                                .shell
-                                .estimate_penetration_mm(d.shell.muzzle_velocity_ms, 60.0);
                             ui.separator();
                             ui.small(format!(
                                 "Est. RHA pen: {:.0} mm (0m) | {:.0} mm (1000m)",
                                 pen0, pen1000
-                            ));
-                            ui.small(format!(
-                                "At 60°: {:.0} mm | Vel @ 1km: {:.0} m/s",
-                                pen60, v1000
                             ));
                         });
 
@@ -1386,121 +1422,65 @@ fn ui_system(
             });
     }
 
-    // Top-right HUD: compact military-style Fire Control & Telemetry (hidden in sniper optic)
-    if !rig.sniper_mode {
-        egui::Window::new("Fire Control")
-            .anchor(egui::Align2::RIGHT_TOP, [-10.0, 10.0])
-            .resizable(false)
-            .collapsible(false)
-            .default_width(265.0)
-            .show(ctx, |ui| {
-                ui.label(format!(
-                    "{} | {}",
-                    sim_res.sim.blueprint.name, sim_res.sim.blueprint.shell.name
-                ));
-                ui.separator();
-
-                ui.horizontal(|ui| {
-                    ui.label(format!("SPD {:+.1} km/h", tel.speed_kmh));
-                    ui.separator();
-                    ui.strong(format!("GEAR {}", tel.gear_label));
-                    ui.separator();
-                    ui.label(format!("{:.0} RPM", tel.rpm));
-                });
-
-                if let Some(dist) = sim_res.lrf_distance {
-                    let target = sim_res.lrf_target.as_deref().unwrap_or("Terrain");
-                    ui.label(format!("LRF: {:.0} m ({})", dist, target));
-                } else {
-                    ui.label("LRF: ---");
-                }
-
-                if tel.reload_remaining_s <= 0.01 {
-                    ui.colored_label(egui::Color32::from_rgb(150, 220, 155), "BREECH: READY");
-                } else {
-                    ui.colored_label(
-                        egui::Color32::from_rgb(225, 195, 110),
-                        format!("RELOAD: {:.1} s", tel.reload_remaining_s),
-                    );
-                }
-
-                if let Some(rep) = &sim_res.last_report {
-                    ui.separator();
-                    let color = match rep.outcome {
-                        PenetrationOutcome::Penetrated => egui::Color32::from_rgb(145, 225, 155),
-                        PenetrationOutcome::Ricochet => egui::Color32::from_rgb(230, 205, 120),
-                        PenetrationOutcome::NonPenetration => egui::Color32::from_rgb(230, 120, 115),
-                        PenetrationOutcome::TerrainHit => egui::Color32::from_rgb(185, 188, 190),
-                    };
-                    ui.colored_label(color, rep.outcome.label());
-                    ui.small(format!("{}", rep.target_name));
-                    if let Some(armor) = &rep.armor_label {
-                        ui.small(format!(
-                            "{} | {:.1}° | Pen {:.0} / Eff {:.0} mm",
-                            armor, rep.obliquity_deg, rep.penetration_mm, rep.effective_armor_mm
-                        ));
-                    }
-                    ui.small(format!(
-                        "{:.0} m | {:.0} m/s",
-                        rep.distance_m, rep.impact_speed_ms
-                    ));
-                }
-
-                ui.separator();
-                ui.small("WASD: Drive | B: Brake | Shift: Sight | RMB: Zoom");
-                ui.small("Mouse: Aim | C: Free Look | LMB/Space: Fire | Esc: UI");
-            });
-    }
-
     Ok(())
 }
 
-/// Clean War Thunder-style 3rd-person reticle:
-/// - Center aim circle (where camera/mouse is pointing)
-/// - Live gun barrel reticle (tracks where the barrel is physically pointed)
+/// Clean War Thunder 3rd-person reticle:
+/// - Independent mouse-aim circle (moves freely across the screen ahead of camera lag)
+/// - Live physical gun barrel indicator + circular reload progress ring
 fn draw_third_person_reticle(ctx: &egui::Context, sim_res: &SimResource, rig: &CameraRig) {
     let rect = ctx.content_rect();
-    let center = rect.center();
     let painter = ctx.layer_painter(egui::LayerId::new(
         egui::Order::Foreground,
         egui::Id::new("wt_tp_reticle"),
     ));
 
-    let aim_alpha = if rig.cursor_locked { 205 } else { 95 };
-    let aim_stroke = egui::Stroke::new(
-        1.2,
-        egui::Color32::from_rgba_unmultiplied(235, 238, 232, aim_alpha),
-    );
-    // Subtle outer mouse-aim ring
-    painter.circle_stroke(center, 18.0, aim_stroke);
-    painter.circle_filled(
-        center,
-        1.5,
-        egui::Color32::from_rgba_unmultiplied(235, 238, 232, aim_alpha),
-    );
+    // 1) Independent mouse-aim circle (hidden while holding C free-look)
+    if !rig.free_look_active
+        && let Some(apos) = sim_res.aim_screen_pos
+    {
+        let ap = egui::pos2(apos.x, apos.y);
+        if rect.contains(ap) {
+            let alpha = if rig.cursor_locked { 220 } else { 120 };
+            let col = egui::Color32::from_rgba_unmultiplied(240, 242, 236, alpha);
+            painter.circle_stroke(ap, 17.0, egui::Stroke::new(1.4, col));
+            painter.circle_filled(ap, 1.6, col);
+        }
+    }
 
-    // Physical gun barrel tracking marker
+    // 2) Physical gun barrel circle + reload progress arc (like War Thunder screenshot_992)
     if let Some(gpos) = sim_res.gun_screen_pos {
         let gp = egui::pos2(gpos.x, gpos.y);
         if rect.contains(gp) {
-            let gun_col = if sim_res.sim.reload_timer_s <= 0.01 {
-                egui::Color32::from_rgba_unmultiplied(215, 225, 210, 220)
+            let reload_total = sim_res.sim.blueprint.reload_time_s.max(0.1);
+            let reload_rem = sim_res.sim.reload_timer_s;
+            let reloading = reload_rem > 0.01;
+
+            let base_col = if reloading {
+                egui::Color32::from_rgba_unmultiplied(210, 85, 65, 225)
             } else {
-                egui::Color32::from_rgba_unmultiplied(220, 175, 95, 200)
+                egui::Color32::from_rgba_unmultiplied(230, 235, 225, 225)
             };
-            let gstroke = egui::Stroke::new(1.3, gun_col);
-            painter.circle_stroke(gp, 7.0, gstroke);
-            painter.line_segment([gp + egui::vec2(-11.0, 0.0), gp + egui::vec2(-4.0, 0.0)], gstroke);
-            painter.line_segment([gp + egui::vec2(4.0, 0.0), gp + egui::vec2(11.0, 0.0)], gstroke);
-            painter.line_segment([gp + egui::vec2(0.0, -11.0), gp + egui::vec2(0.0, -4.0)], gstroke);
-            painter.line_segment([gp + egui::vec2(0.0, 4.0), gp + egui::vec2(0.0, 11.0)], gstroke);
+            let stroke = egui::Stroke::new(1.3, base_col);
+            painter.circle_stroke(gp, 7.5, stroke);
+            painter.circle_filled(gp, 1.3, base_col);
+
+            if reloading {
+                let progress = (1.0 - reload_rem / reload_total).clamp(0.0, 1.0);
+                draw_arc(
+                    &painter,
+                    gp,
+                    12.5,
+                    -FRAC_PI_2,
+                    -FRAC_PI_2 + progress * TAU,
+                    egui::Stroke::new(2.2, egui::Color32::from_rgba_unmultiplied(235, 95, 60, 235)),
+                );
+            }
         }
     }
 }
 
-/// Realistic circular tank gunner optical sight (Shift):
-/// Dark circular optic mask, crisp dark stadia/mil reticle, ballistic drop ticks,
-/// physical barrel alignment marker, and minimal FCS readout.
+/// Circular optical gunner sight (Shift): clean dark military reticle + reload arc.
 fn draw_optical_ring_sight(ctx: &egui::Context, sim_res: &SimResource, rig: &CameraRig) {
     let rect = ctx.content_rect();
     let center = rect.center();
@@ -1510,28 +1490,17 @@ fn draw_optical_ring_sight(ctx: &egui::Context, sim_res: &SimResource, rig: &Cam
         egui::Id::new("wt_optical_sight"),
     ));
 
-    // 1) Dark circular vignette mask outside the optical aperture
-    let mask_color = egui::Color32::from_rgba_unmultiplied(10, 11, 12, 245);
-    let diag = rect.size().length();
-    let ring_thickness = diag;
-    painter.circle_stroke(
-        center,
-        radius + ring_thickness * 0.5,
-        egui::Stroke::new(ring_thickness, mask_color),
-    );
-    // Crisp inner optical ring bezel
+    // Crisp outer ring bezel
     painter.circle_stroke(
         center,
         radius,
-        egui::Stroke::new(2.0, egui::Color32::from_rgba_unmultiplied(28, 30, 32, 255)),
+        egui::Stroke::new(2.0, egui::Color32::from_rgba_unmultiplied(22, 24, 24, 245)),
     );
 
-    // 2) Crisp dark military reticle lines (like real day-optic glass etching)
     let reticle_col = egui::Color32::from_rgba_unmultiplied(16, 18, 16, 230);
     let thin = egui::Stroke::new(1.15, reticle_col);
     let thick = egui::Stroke::new(2.2, reticle_col);
 
-    // Horizontal stadia lines with small center gap
     let gap = 10.0;
     painter.line_segment(
         [egui::pos2(center.x - radius * 0.96, center.y), egui::pos2(center.x - gap, center.y)],
@@ -1541,7 +1510,6 @@ fn draw_optical_ring_sight(ctx: &egui::Context, sim_res: &SimResource, rig: &Cam
         [egui::pos2(center.x + gap, center.y), egui::pos2(center.x + radius * 0.96, center.y)],
         thin,
     );
-    // Thick outer horizontal posts
     painter.line_segment(
         [egui::pos2(center.x - radius * 0.96, center.y), egui::pos2(center.x - radius * 0.58, center.y)],
         thick,
@@ -1551,7 +1519,6 @@ fn draw_optical_ring_sight(ctx: &egui::Context, sim_res: &SimResource, rig: &Cam
         thick,
     );
 
-    // Horizontal mil lead ticks (4, 8, 12, 16 mil)
     let mil_px = (radius / 26.0).max(8.0);
     for i in 1..=8 {
         let dx = i as f32 * mil_px;
@@ -1561,10 +1528,7 @@ fn draw_optical_ring_sight(ctx: &egui::Context, sim_res: &SimResource, rig: &Cam
         let tick_h = if i % 2 == 0 { 7.0 } else { 4.0 };
         for side in [-1.0_f32, 1.0] {
             let x = center.x + side * dx;
-            painter.line_segment(
-                [egui::pos2(x, center.y), egui::pos2(x, center.y + tick_h)],
-                thin,
-            );
+            painter.line_segment([egui::pos2(x, center.y), egui::pos2(x, center.y + tick_h)], thin);
             if i % 2 == 0 {
                 painter.text(
                     egui::pos2(x, center.y - 10.0),
@@ -1577,7 +1541,6 @@ fn draw_optical_ring_sight(ctx: &egui::Context, sim_res: &SimResource, rig: &Cam
         }
     }
 
-    // Vertical range ladder downward + top post
     painter.line_segment(
         [egui::pos2(center.x, center.y - radius * 0.96), egui::pos2(center.x, center.y - radius * 0.52)],
         thick,
@@ -1591,7 +1554,6 @@ fn draw_optical_ring_sight(ctx: &egui::Context, sim_res: &SimResource, rig: &Cam
         thin,
     );
 
-    // Ballistic range ticks (400m, 800m, 1200m, 1600m, 2000m)
     let drop_step = radius * 0.105;
     for i in 1..=6 {
         let y = center.y + i as f32 * drop_step;
@@ -1599,10 +1561,7 @@ fn draw_optical_ring_sight(ctx: &egui::Context, sim_res: &SimResource, rig: &Cam
             break;
         }
         let half_w = if i % 2 == 0 { 16.0 } else { 9.0 };
-        painter.line_segment(
-            [egui::pos2(center.x - half_w, y), egui::pos2(center.x + half_w, y)],
-            thin,
-        );
+        painter.line_segment([egui::pos2(center.x - half_w, y), egui::pos2(center.x + half_w, y)], thin);
         if i % 2 == 0 {
             painter.text(
                 egui::pos2(center.x + half_w + 14.0, y),
@@ -1614,58 +1573,300 @@ fn draw_optical_ring_sight(ctx: &egui::Context, sim_res: &SimResource, rig: &Cam
         }
     }
 
-    // Central aiming chevron (^)
     painter.line_segment([center, center + egui::vec2(-7.0, 9.0)], egui::Stroke::new(1.5, reticle_col));
     painter.line_segment([center, center + egui::vec2(7.0, 9.0)], egui::Stroke::new(1.5, reticle_col));
 
-    // Inner rangefinding reference ring (subtle thin circle)
-    painter.circle_stroke(
-        center,
-        radius * 0.24,
-        egui::Stroke::new(0.8, egui::Color32::from_rgba_unmultiplied(16, 18, 16, 110)),
-    );
+    // Reload progress arc around center if reloading
+    let reload_rem = sim_res.sim.reload_timer_s;
+    if reload_rem > 0.01 {
+        let progress = (1.0 - reload_rem / sim_res.sim.blueprint.reload_time_s.max(0.1)).clamp(0.0, 1.0);
+        draw_arc(
+            &painter,
+            center,
+            18.0,
+            -FRAC_PI_2,
+            -FRAC_PI_2 + progress * TAU,
+            egui::Stroke::new(2.0, egui::Color32::from_rgba_unmultiplied(220, 75, 50, 225)),
+        );
+    }
 
-    // Physical gun barrel alignment indicator inside optic (shows turret lag)
+    // Physical barrel alignment indicator inside optic
     if let Some(gpos) = sim_res.gun_screen_pos {
         let gp = egui::pos2(gpos.x, gpos.y);
         if (gp - center).length() < radius * 0.92 {
             let lag_col = egui::Color32::from_rgba_unmultiplied(210, 45, 35, 190);
             let lag_stroke = egui::Stroke::new(1.1, lag_col);
             painter.circle_stroke(gp, 5.0, lag_stroke);
-            painter.line_segment([gp + egui::vec2(-8.0, 0.0), gp + egui::vec2(8.0, 0.0)], lag_stroke);
-            painter.line_segment([gp + egui::vec2(0.0, -8.0), gp + egui::vec2(0.0, 8.0)], lag_stroke);
         }
     }
 
-    // Minimal monochrome FCS digital readout at bottom of optic
     let zoom = 60.0 / rig.sniper_fov_deg.max(1.0);
     let lrf = match sim_res.lrf_distance {
         Some(d) => format!("{:04.0} m", d),
         None => "---- m".to_string(),
     };
-    let breech = if sim_res.sim.reload_timer_s <= 0.01 {
+    let breech = if reload_rem <= 0.01 {
         "RDY".to_string()
     } else {
-        format!("RLD {:.1}s", sim_res.sim.reload_timer_s)
+        format!("RLD {:.1}s", reload_rem)
     };
-    let fcs_col = egui::Color32::from_rgba_unmultiplied(185, 225, 185, 225);
     let fcs_line = format!(
         "{:.1}x   LRF {}   {}   {}",
-        zoom,
-        lrf,
-        sim_res.sim.blueprint.shell.name,
-        breech
+        zoom, lrf, sim_res.sim.blueprint.shell.name, breech
     );
     painter.text(
-        egui::pos2(center.x, center.y + radius * 0.87),
+        egui::pos2(center.x, center.y + radius * 0.88),
         egui::Align2::CENTER_CENTER,
         fcs_line,
-        egui::FontId::monospace(12.5),
-        fcs_col,
+        egui::FontId::monospace(12.0),
+        egui::Color32::from_rgba_unmultiplied(25, 28, 25, 235),
+    );
+}
+
+/// Compact War Thunder-style bottom-left tank status widget (hull/turret compass + gear/rpm/speed).
+fn draw_bottom_left_status(
+    ctx: &egui::Context,
+    sim_res: &SimResource,
+    tel: &tank_core::TankTelemetry,
+) {
+    let rect = ctx.content_rect();
+    let painter = ctx.layer_painter(egui::LayerId::new(
+        egui::Order::Foreground,
+        egui::Id::new("wt_bl_status"),
+    ));
+
+    let center = egui::pos2(rect.left() + 72.0, rect.bottom() - 72.0);
+    let r = 56.0;
+    painter.circle_filled(
+        center,
+        r,
+        egui::Color32::from_rgba_unmultiplied(22, 26, 30, 145),
+    );
+    painter.circle_stroke(
+        center,
+        r,
+        egui::Stroke::new(1.2, egui::Color32::from_rgba_unmultiplied(180, 190, 195, 110)),
     );
 
-    // Subtle azimuth degree ticks on upper bezel arc
-    let _ = TAU;
+    // Hull silhouette (pointing up)
+    let hull_rect = egui::Rect::from_center_size(center, egui::vec2(22.0, 42.0));
+    painter.rect_stroke(
+        hull_rect,
+        2.0,
+        egui::Stroke::new(1.5, egui::Color32::from_rgba_unmultiplied(210, 220, 215, 210)),
+        egui::StrokeKind::Middle,
+    );
+
+    // Turret & barrel rotated by turret_yaw_rad
+    let yaw = -sim_res.sim.turret_yaw_rad; // screen-space clockwise
+    let dir = egui::vec2(yaw.sin(), -yaw.cos());
+    painter.circle_stroke(
+        center,
+        8.5,
+        egui::Stroke::new(1.4, egui::Color32::from_rgba_unmultiplied(225, 235, 225, 230)),
+    );
+    painter.line_segment(
+        [center + dir * 7.0, center + dir * 32.0],
+        egui::Stroke::new(2.2, egui::Color32::from_rgba_unmultiplied(235, 240, 230, 240)),
+    );
+
+    // Compact telemetry text to the right of the circle
+    let text_x = center.x + r + 12.0;
+    let font = egui::FontId::monospace(12.5);
+    let col = egui::Color32::from_rgba_unmultiplied(235, 240, 235, 235);
+    painter.text(
+        egui::pos2(text_x, center.y - 22.0),
+        egui::Align2::LEFT_CENTER,
+        format!("GEAR  {}", tel.gear_label),
+        font.clone(),
+        col,
+    );
+    painter.text(
+        egui::pos2(text_x, center.y - 4.0),
+        egui::Align2::LEFT_CENTER,
+        format!("RPM   {:.0}", tel.rpm),
+        font.clone(),
+        col,
+    );
+    painter.text(
+        egui::pos2(text_x, center.y + 14.0),
+        egui::Align2::LEFT_CENTER,
+        format!("SPD   {:+.0} km/h", tel.speed_kmh),
+        font.clone(),
+        col,
+    );
+    if let Some(dist) = sim_res.lrf_distance {
+        painter.text(
+            egui::pos2(text_x, center.y + 32.0),
+            egui::Align2::LEFT_CENTER,
+            format!("LRF   {:.0} m", dist),
+            font,
+            egui::Color32::from_rgba_unmultiplied(165, 225, 240, 235),
+        );
+    }
+}
+
+/// War Thunder-style top-right X-Ray Hit Camera showing armor cross-section, impact angle,
+/// penetration/ricochet animation, and post-penetration spalling cone.
+fn draw_xray_hit_camera(ctx: &egui::Context, rep: &ShotReport, elapsed: f32) {
+    let rect = ctx.content_rect();
+    let box_w = 290.0;
+    let box_h = 175.0;
+    let box_rect = egui::Rect::from_min_size(
+        egui::pos2(rect.right() - box_w - 12.0, rect.top() + 12.0),
+        egui::vec2(box_w, box_h),
+    );
+    let painter = ctx.layer_painter(egui::LayerId::new(
+        egui::Order::Foreground,
+        egui::Id::new("wt_xray_hitcam"),
+    ));
+
+    // Dark X-Ray background panel
+    painter.rect_filled(
+        box_rect,
+        4.0,
+        egui::Color32::from_rgba_unmultiplied(16, 20, 24, 215),
+    );
+    painter.rect_stroke(
+        box_rect,
+        4.0,
+        egui::Stroke::new(1.2, egui::Color32::from_rgba_unmultiplied(110, 125, 135, 160)),
+        egui::StrokeKind::Middle,
+    );
+
+    let title_col = match rep.outcome {
+        PenetrationOutcome::Penetrated => egui::Color32::from_rgb(245, 110, 70),
+        PenetrationOutcome::Ricochet => egui::Color32::from_rgb(240, 210, 95),
+        PenetrationOutcome::NonPenetration => egui::Color32::from_rgb(195, 200, 205),
+        PenetrationOutcome::TerrainHit => egui::Color32::GRAY,
+    };
+    painter.text(
+        egui::pos2(box_rect.center().x, box_rect.top() + 14.0),
+        egui::Align2::CENTER_CENTER,
+        rep.outcome.label(),
+        egui::FontId::monospace(13.0),
+        title_col,
+    );
+
+    // Cross-section diagram area
+    let diag_center = egui::pos2(box_rect.center().x, box_rect.top() + 86.0);
+    let obliq_rad = rep.obliquity_deg.clamp(0.0, 82.0).to_radians();
+    // Armor plate tilted by impact obliquity
+    let plate_dir = egui::vec2(obliq_rad.sin(), -obliq_rad.cos());
+    let plate_norm = egui::vec2(-plate_dir.y, plate_dir.x);
+    let plate_half_h = 46.0;
+    let plate_half_t = (rep.effective_armor_mm / 40.0).clamp(6.0, 16.0);
+
+    let corners = [
+        diag_center + plate_dir * plate_half_h - plate_norm * plate_half_t,
+        diag_center + plate_dir * plate_half_h + plate_norm * plate_half_t,
+        diag_center - plate_dir * plate_half_h + plate_norm * plate_half_t,
+        diag_center - plate_dir * plate_half_h - plate_norm * plate_half_t,
+    ];
+    painter.add(egui::Shape::convex_polygon(
+        corners.to_vec(),
+        egui::Color32::from_rgba_unmultiplied(95, 115, 130, 150),
+        egui::Stroke::new(1.4, egui::Color32::from_rgba_unmultiplied(185, 205, 220, 220)),
+    ));
+
+    // Animated incoming shell arrow from left -> impact point
+    let anim_t = (elapsed / 0.35).clamp(0.0, 1.0);
+    let start_pt = egui::pos2(box_rect.left() + 20.0, diag_center.y);
+    let hit_pt = diag_center - egui::vec2(plate_half_t * 0.6, 0.0);
+    let cur_tip = start_pt + (hit_pt - start_pt) * anim_t;
+    painter.line_segment(
+        [start_pt, cur_tip],
+        egui::Stroke::new(2.2, egui::Color32::from_rgb(245, 215, 110)),
+    );
+
+    // Post-impact visualization after shell reaches armor
+    if anim_t >= 0.95 {
+        match rep.outcome {
+            PenetrationOutcome::Penetrated => {
+                // Main residual penetrator + orange-red spalling cone to the right
+                let spall_t = ((elapsed - 0.32) / 0.45).clamp(0.0, 1.0);
+                let exit_pt = diag_center + egui::vec2(plate_half_t * 0.8, 0.0);
+                painter.line_segment(
+                    [hit_pt, exit_pt],
+                    egui::Stroke::new(2.0, egui::Color32::from_rgb(255, 130, 50)),
+                );
+                for i in -3..=3 {
+                    let spread = (i as f32) * 0.14;
+                    let len = (82.0 - (i.abs() as f32) * 9.0) * spall_t;
+                    let end = exit_pt + egui::vec2(spread.cos(), spread.sin()) * len;
+                    let col = if i == 0 {
+                        egui::Color32::from_rgb(255, 210, 90)
+                    } else {
+                        egui::Color32::from_rgba_unmultiplied(245, 95, 45, 220)
+                    };
+                    painter.line_segment([exit_pt, end], egui::Stroke::new(1.5, col));
+                }
+            }
+            PenetrationOutcome::Ricochet => {
+                let ric_t = ((elapsed - 0.32) / 0.35).clamp(0.0, 1.0);
+                let bounce_end = hit_pt + egui::vec2(-35.0, -55.0) * ric_t;
+                painter.line_segment(
+                    [hit_pt, bounce_end],
+                    egui::Stroke::new(2.0, egui::Color32::from_rgb(245, 220, 95)),
+                );
+            }
+            PenetrationOutcome::NonPenetration | PenetrationOutcome::TerrainHit => {
+                painter.circle_stroke(
+                    hit_pt,
+                    8.0,
+                    egui::Stroke::new(1.6, egui::Color32::from_rgb(220, 110, 90)),
+                );
+            }
+        }
+    }
+
+    // Bottom readout inside X-Ray box
+    let armor_str = rep.armor_label.as_deref().unwrap_or("Armor");
+    painter.text(
+        egui::pos2(box_rect.left() + 10.0, box_rect.bottom() - 28.0),
+        egui::Align2::LEFT_CENTER,
+        format!("{} @ {:.0}°  ({:.0} m)", armor_str, rep.obliquity_deg, rep.distance_m),
+        egui::FontId::monospace(10.5),
+        egui::Color32::from_rgba_unmultiplied(210, 218, 224, 230),
+    );
+    painter.text(
+        egui::pos2(box_rect.left() + 10.0, box_rect.bottom() - 13.0),
+        egui::Align2::LEFT_CENTER,
+        format!(
+            "Pen {:.0} mm vs Eff {:.0} mm  |  {:.0} m/s",
+            rep.penetration_mm, rep.effective_armor_mm, rep.impact_speed_ms
+        ),
+        egui::FontId::monospace(10.5),
+        egui::Color32::from_rgba_unmultiplied(180, 195, 205, 230),
+    );
+}
+
+fn draw_arc(
+    painter: &egui::Painter,
+    center: egui::Pos2,
+    radius: f32,
+    start_angle: f32,
+    end_angle: f32,
+    stroke: egui::Stroke,
+) {
+    let steps = 28;
+    let mut pts = Vec::with_capacity(steps + 1);
+    for i in 0..=steps {
+        let t = i as f32 / steps as f32;
+        let a = start_angle + (end_angle - start_angle) * t;
+        pts.push(center + egui::vec2(a.cos(), a.sin()) * radius);
+    }
+    painter.add(egui::Shape::line(pts, stroke));
+}
+
+fn wrap_angle(mut a: f32) -> f32 {
+    while a > PI {
+        a -= TAU;
+    }
+    while a < -PI {
+        a += TAU;
+    }
+    a
 }
 
 fn blueprints_dir() -> PathBuf {
