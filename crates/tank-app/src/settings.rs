@@ -32,7 +32,6 @@ pub struct GameSettings {
     // Audio
     pub master_volume: f32,
     pub engine_volume: f32,
-    pub gun_volume: f32,
 
     // Dirty flags
     pub camo_dirty: bool,
@@ -57,8 +56,7 @@ impl Default for GameSettings {
             live_3d_preview: true,
 
             master_volume: 0.75,
-            engine_volume: 0.55,
-            gun_volume: 0.90,
+            engine_volume: 0.70,
 
             camo_dirty: false,
         }
@@ -142,11 +140,7 @@ pub fn draw_settings_menu(ctx: &egui::Context, settings: &mut GameSettings) -> M
                     );
                     ui.add(
                         egui::Slider::new(&mut settings.engine_volume, 0.0..=1.0)
-                            .text("Engine Rumble"),
-                    );
-                    ui.add(
-                        egui::Slider::new(&mut settings.gun_volume, 0.0..=1.0)
-                            .text("Cannon & Impacts"),
+                            .text("Engine Bass Volume"),
                     );
                 }
             }

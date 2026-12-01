@@ -23,8 +23,8 @@ use tank_core::{
 };
 
 use crate::audio::{
-    EngineIdleAudio, EngineRoarAudio, SoundBank, TrackClatterAudio, TurretServoAudio,
-    create_sound_bank, play_one_shot, spawn_continuous_loops, update_continuous_audio,
+    EngineAudioMarker, EngineAudioState, init_engine_audio, rebuild_engine_audio_if_needed,
+    update_engine_audio,
 };
 use crate::effects::{
     EffectAssets, FlashLightEffect, ProjectileVisual, TimedEffectVisual, spawn_impact_effects,
@@ -35,11 +35,11 @@ use crate::settings::{GameSettings, MenuAction, draw_settings_menu};
 use crate::shell_view::draw_shell_cutaway;
 use crate::tank_model::{
     BarrelVisual, HullVisual, SprocketVisual, TankMaterials, TankVisualRoot, TurretVisual,
-    WheelVisual, WhipAntenna, spawn_detailed_tank,
+    WheelVisual, spawn_tank_from_config,
 };
 use crate::textures::{
-    CamoPattern, generate_armor_pbr, generate_concrete_pbr, generate_grille_pbr,
-    generate_ground_pbr, generate_gunmetal_pbr, generate_target_pbr, generate_track_pbr,
+    CamoPattern, generate_armor_pbr, generate_concrete_pbr, generate_ground_pbr,
+    generate_gunmetal_pbr, generate_target_pbr, generate_track_pbr,
 };
 use crate::tracks::{TrackLinkVisual, TrackMarkVisual, TrackMaterials, update_articulated_tracks};
 
@@ -81,9 +81,7 @@ struct SimResource {
     smooth_throttle: f32,
     smooth_steer: f32,
     dust_timer: f32,
-    exhaust_timer: f32,
     track_mark_timer: f32,
-    turret_slew_rate: f32,
     last_report: Option<ShotReport>,
     hit_cam_timer: f32,
     hit_cam_elapsed: f32,
@@ -157,9 +155,8 @@ fn setup_scene(
     let ground = ProvingGround::standard();
     let sim = TankSimulation::new(blueprint.clone(), ground.clone());
 
-    // 44.1 kHz multi-layer procedural audio bank + continuous V12 / track / turret loops
-    let sound_bank = create_sound_bank(&mut audio_assets);
-    spawn_continuous_loops(&mut commands, &sound_bank);
+    // Deep bassy cylinder-driven diesel engine loop (only audio source)
+    let engine_audio = init_engine_audio(&mut commands, &mut audio_assets, blueprint.engine_cylinders);
 
     // Realistic afternoon sun + cool sky hemisphere ambient
     commands.insert_resource(GlobalAmbientLight {
@@ -183,7 +180,6 @@ fn setup_scene(
     let armor_pbr = generate_armor_pbr(&mut images, settings.camo);
     let gunmetal_pbr = generate_gunmetal_pbr(&mut images);
     let track_pbr = generate_track_pbr(&mut images);
-    let grille_pbr = generate_grille_pbr(&mut images);
     let ground_pbr = generate_ground_pbr(&mut images);
     let concrete_pbr = generate_concrete_pbr(&mut images);
     let target_rha_pbr = generate_target_pbr(&mut images, [118.0, 56.0, 48.0], false);
@@ -237,37 +233,6 @@ fn setup_scene(
             base_color: Color::srgb(0.28, 0.31, 0.24),
             metallic: 0.45,
             perceptual_roughness: 0.56,
-            ..default()
-        }),
-        grille: materials.add(StandardMaterial {
-            base_color: Color::WHITE,
-            base_color_texture: Some(grille_pbr.albedo),
-            normal_map_texture: Some(grille_pbr.normal),
-            metallic_roughness_texture: Some(grille_pbr.metallic_roughness),
-            metallic: 1.0,
-            perceptual_roughness: 1.0,
-            ..default()
-        }),
-        optics_glass: materials.add(StandardMaterial {
-            base_color: Color::srgb(0.05, 0.14, 0.16),
-            metallic: 0.92,
-            perceptual_roughness: 0.08,
-            ..default()
-        }),
-        headlight_glow: materials.add(StandardMaterial {
-            base_color: Color::srgb(1.0, 0.95, 0.78),
-            emissive: LinearRgba::new(3.2, 2.7, 1.6, 1.0),
-            ..default()
-        }),
-        taillight_glow: materials.add(StandardMaterial {
-            base_color: Color::srgb(0.90, 0.15, 0.10),
-            emissive: LinearRgba::new(2.2, 0.25, 0.12, 1.0),
-            ..default()
-        }),
-        canvas_tarp: materials.add(StandardMaterial {
-            base_color: Color::srgb(0.26, 0.29, 0.21),
-            metallic: 0.0,
-            perceptual_roughness: 0.94,
             ..default()
         }),
         track: TrackMaterials {
@@ -389,7 +354,7 @@ fn setup_scene(
     // Proving ground range landmarks, target stands, berms, hills, and distant pines
     spawn_proving_ground_scenery(&mut commands, &mut meshes, &mut materials, &ground);
 
-    spawn_detailed_tank(&mut commands, &mut meshes, &shared.tank_mats, &sim);
+    spawn_tank_from_config(&mut commands, &mut meshes, &shared.tank_mats, &sim);
 
     let rig = CameraRig {
         raw_aim_yaw: 0.0,
@@ -424,7 +389,7 @@ fn setup_scene(
     ));
 
     let saved_files = list_saved_blueprints();
-    commands.insert_resource(sound_bank);
+    commands.insert_resource(engine_audio);
     commands.insert_resource(settings);
     commands.insert_resource(shared);
     commands.insert_resource(rig);
@@ -441,9 +406,7 @@ fn setup_scene(
         smooth_throttle: 0.0,
         smooth_steer: 0.0,
         dust_timer: 0.0,
-        exhaust_timer: 0.0,
         track_mark_timer: 0.0,
-        turret_slew_rate: 0.0,
         last_report: None,
         hit_cam_timer: 0.0,
         hit_cam_elapsed: 0.0,
@@ -550,11 +513,14 @@ fn handle_mode_and_settings(
 fn handle_rebuild_requests(
     mut commands: Commands,
     mut meshes: ResMut<Assets<Mesh>>,
+    mut audio_assets: ResMut<Assets<AudioSource>>,
+    mut engine_audio: ResMut<EngineAudioState>,
     shared: Res<SharedAssets>,
     mut builder: ResMut<BuilderState>,
     mut sim_res: ResMut<SimResource>,
     tank_entities: Query<Entity, With<TankVisualRoot>>,
     proj_entities: Query<Entity, With<ProjectileVisual>>,
+    engine_entities: Query<Entity, With<EngineAudioMarker>>,
 ) {
     let Some(action) = builder.pending_rebuild.take() else {
         return;
@@ -579,7 +545,14 @@ fn handle_rebuild_requests(
         }
     }
     builder.draft = sim_res.sim.blueprint.clone();
-    spawn_detailed_tank(&mut commands, &mut meshes, &shared.tank_mats, &sim_res.sim);
+    spawn_tank_from_config(&mut commands, &mut meshes, &shared.tank_mats, &sim_res.sim);
+    rebuild_engine_audio_if_needed(
+        &mut commands,
+        &mut audio_assets,
+        &mut engine_audio,
+        &engine_entities,
+        sim_res.sim.blueprint.engine_cylinders,
+    );
 }
 
 fn update_camera_and_aim(
@@ -754,7 +727,6 @@ fn step_simulation(
     mut builder: ResMut<BuilderState>,
     mut commands: Commands,
     shared: Res<SharedAssets>,
-    sound_bank: Res<SoundBank>,
 ) {
     if settings.menu_open {
         return;
@@ -837,25 +809,15 @@ fn step_simulation(
         sim_res.hit_cam_elapsed += dt;
     }
 
-    let gun_vol = settings.master_volume * settings.gun_volume;
     let mut steps = 0;
     let mut fire_pending = input.fire;
-    let prev_turret_yaw = sim_res.sim.turret_yaw_rad;
-    let mut total_step_dt = 0.0_f32;
     while sim_res.accumulator >= FIXED_DT && steps < 6 {
         let mut step_input = input;
         step_input.fire = fire_pending;
         fire_pending = false;
 
         let shots_before = sim_res.sim.projectiles.len();
-        let reload_before = sim_res.sim.reload_timer_s;
         sim_res.sim.step(step_input);
-        total_step_dt += FIXED_DT;
-
-        // Play breech-lock ready clunk when reload finishes
-        if reload_before > 0.01 && sim_res.sim.reload_timer_s <= 0.01 {
-            play_one_shot(&mut commands, sound_bank.reload_ready.clone(), gun_vol * 0.72);
-        }
 
         if sim_res.sim.projectiles.len() > shots_before {
             sim_res.shots_fired += 1;
@@ -863,9 +825,6 @@ fn step_simulation(
             let mp = to_bevy_vec(muzzle_pos);
             let md = to_bevy_vec(muzzle_dir);
             let shell_type = sim_res.sim.blueprint.shell.shell_type;
-
-            // Cannon audio boom
-            play_one_shot(&mut commands, sound_bank.cannon_fire.clone(), gun_vol);
 
             // Multi-layered muzzle flash, PointLight, sabot petals, smoke, and ground dust shockwave
             spawn_muzzle_blast_effects(
@@ -880,32 +839,10 @@ fn step_simulation(
 
         let reports: Vec<ShotReport> = sim_res.sim.recent_reports.clone();
         for rep in reports {
-            let is_explosive = matches!(rep.shell_type, ShellType::He | ShellType::HeatFs);
             match rep.outcome {
-                PenetrationOutcome::Penetrated => {
-                    sim_res.penetrations += 1;
-                    let sfx = if is_explosive {
-                        sound_bank.hit_explosion.clone()
-                    } else {
-                        sound_bank.hit_penetration.clone()
-                    };
-                    play_one_shot(&mut commands, sfx, gun_vol * 0.85);
-                }
-                PenetrationOutcome::Ricochet => {
-                    sim_res.ricochets += 1;
-                    play_one_shot(&mut commands, sound_bank.hit_ricochet.clone(), gun_vol * 0.85);
-                }
-                PenetrationOutcome::NonPenetration => {
-                    let sfx = if is_explosive {
-                        sound_bank.hit_explosion.clone()
-                    } else {
-                        sound_bank.hit_penetration.clone()
-                    };
-                    play_one_shot(&mut commands, sfx, gun_vol * 0.65);
-                }
-                PenetrationOutcome::TerrainHit => {
-                    play_one_shot(&mut commands, sound_bank.hit_explosion.clone(), gun_vol * 0.65);
-                }
+                PenetrationOutcome::Penetrated => sim_res.penetrations += 1,
+                PenetrationOutcome::Ricochet => sim_res.ricochets += 1,
+                PenetrationOutcome::NonPenetration | PenetrationOutcome::TerrainHit => {}
             }
 
             spawn_impact_effects(&mut commands, &shared.fx, &rep, settings.smoke_effects);
@@ -919,11 +856,6 @@ fn step_simulation(
 
         sim_res.accumulator -= FIXED_DT;
         steps += 1;
-    }
-
-    if total_step_dt > 0.0 {
-        let raw_slew = wrap_angle(sim_res.sim.turret_yaw_rad - prev_turret_yaw).abs() / total_step_dt;
-        sim_res.turret_slew_rate = sim_res.turret_slew_rate * 0.75 + raw_slew * 0.25;
     }
 
     // Track dust kicks up behind rear wheels + persistent ground track ruts when driving
@@ -942,7 +874,6 @@ fn step_simulation(
                 }
                 let local = glam::Vec3::new(side * bp.track_center_x(), 0.0, bp.hull_length * 0.36);
                 let mut world = to_bevy_vec(hull_pos + hull_rot * local);
-                // Only stamp ground track marks on flat dirt (near y=0)
                 if world.y < 1.9 {
                     world.y = 0.012;
                     let fwd = to_bevy_quat(hull_rot) * Vec3::NEG_Z;
@@ -963,66 +894,32 @@ fn step_simulation(
         }
     }
 
-    if settings.smoke_effects {
-        if speed_kmh > 8.0 {
-            sim_res.dust_timer -= dt;
-            if sim_res.dust_timer <= 0.0 {
-                sim_res.dust_timer = (0.24 - speed_kmh * 0.0022).clamp(0.06, 0.22);
-                let bp = &sim_res.sim.blueprint;
-                for side in [-1.0_f32, 1.0] {
-                    let local = glam::Vec3::new(
-                        side * bp.track_center_x(),
-                        -bp.hull_height * 0.5 - bp.wheel_radius * 0.5,
-                        bp.hull_length * 0.42,
-                    );
-                    let world = to_bevy_vec(hull_pos + hull_rot * local);
-                    commands.spawn((
-                        TimedEffectVisual {
-                            ttl: 1.05,
-                            max_ttl: 1.05,
-                            shrink: false,
-                            velocity: Vec3::new(0.0, 0.95, 0.0),
-                            gravity: -0.15,
-                            drag: 1.8,
-                            spin: Vec3::ZERO,
-                            expand_rate: 1.7,
-                        },
-                        Mesh3d(shared.fx.smoke_mesh.clone()),
-                        MeshMaterial3d(shared.fx.dust_mat.clone()),
-                        Transform::from_translation(world).with_scale(Vec3::splat(0.55)),
-                    ));
-                }
-            }
-        }
-
-        // Subtle rear diesel exhaust smoke wisps proportional to throttle
-        sim_res.exhaust_timer -= dt;
-        if sim_res.exhaust_timer <= 0.0 {
-            let throttle = sim_res.smooth_throttle.abs();
-            sim_res.exhaust_timer = (0.42 - throttle * 0.28).clamp(0.11, 0.42);
+    if settings.smoke_effects && speed_kmh > 8.0 {
+        sim_res.dust_timer -= dt;
+        if sim_res.dust_timer <= 0.0 {
+            sim_res.dust_timer = (0.24 - speed_kmh * 0.0022).clamp(0.06, 0.22);
             let bp = &sim_res.sim.blueprint;
-            let rear_dir = to_bevy_quat(hull_rot) * Vec3::Z;
             for side in [-1.0_f32, 1.0] {
                 let local = glam::Vec3::new(
-                    side * bp.hull_width * 0.28,
-                    bp.hull_height * 0.34,
-                    bp.hull_length * 0.52,
+                    side * bp.track_center_x(),
+                    -bp.hull_height * 0.5 - bp.wheel_radius * 0.5,
+                    bp.hull_length * 0.42,
                 );
                 let world = to_bevy_vec(hull_pos + hull_rot * local);
                 commands.spawn((
                     TimedEffectVisual {
-                        ttl: 0.85,
-                        max_ttl: 0.85,
+                        ttl: 1.05,
+                        max_ttl: 1.05,
                         shrink: false,
-                        velocity: rear_dir * (1.2 + throttle * 2.4) + Vec3::Y * 0.75,
-                        gravity: -0.35,
-                        drag: 2.2,
+                        velocity: Vec3::new(0.0, 0.95, 0.0),
+                        gravity: -0.15,
+                        drag: 1.8,
                         spin: Vec3::ZERO,
-                        expand_rate: 0.85 + throttle * 0.6,
+                        expand_rate: 1.7,
                     },
                     Mesh3d(shared.fx.smoke_mesh.clone()),
-                    MeshMaterial3d(shared.fx.dark_smoke_mat.clone()),
-                    Transform::from_translation(world).with_scale(Vec3::splat(0.24)),
+                    MeshMaterial3d(shared.fx.dust_mat.clone()),
+                    Transform::from_translation(world).with_scale(Vec3::splat(0.55)),
                 ));
             }
         }
@@ -1044,42 +941,7 @@ fn sync_audio_and_graphics(
     mut images: ResMut<Assets<Image>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut sun_q: Query<&mut DirectionalLight, With<SunLightMarker>>,
-    idle_q: Query<
-        &mut AudioSink,
-        (
-            With<EngineIdleAudio>,
-            Without<EngineRoarAudio>,
-            Without<TrackClatterAudio>,
-            Without<TurretServoAudio>,
-        ),
-    >,
-    roar_q: Query<
-        &mut AudioSink,
-        (
-            With<EngineRoarAudio>,
-            Without<EngineIdleAudio>,
-            Without<TrackClatterAudio>,
-            Without<TurretServoAudio>,
-        ),
-    >,
-    track_q: Query<
-        &mut AudioSink,
-        (
-            With<TrackClatterAudio>,
-            Without<EngineIdleAudio>,
-            Without<EngineRoarAudio>,
-            Without<TurretServoAudio>,
-        ),
-    >,
-    turret_q: Query<
-        &mut AudioSink,
-        (
-            With<TurretServoAudio>,
-            Without<EngineIdleAudio>,
-            Without<EngineRoarAudio>,
-            Without<TrackClatterAudio>,
-        ),
-    >,
+    engine_q: Query<&mut AudioSink, With<EngineAudioMarker>>,
 ) {
     // Update sun shadows toggle
     if let Ok(mut sun) = sun_q.single_mut() {
@@ -1102,23 +964,16 @@ fn sync_audio_and_graphics(
         }
     }
 
-    // Update 4-layer continuous audio (V12 idle, V12 roar/turbo, track clatter, turret servo)
+    // Update bassy cylinder-driven diesel engine loop
     let engine_vol = if settings.menu_open {
         0.0
     } else {
         settings.master_volume * settings.engine_volume
     };
-    let speed_kmh = sim_res.sim.telemetry().speed_kmh;
-    update_continuous_audio(
-        idle_q,
-        roar_q,
-        track_q,
-        turret_q,
+    update_engine_audio(
+        engine_q,
         sim_res.sim.drivetrain.rpm,
         sim_res.smooth_throttle.abs(),
-        speed_kmh,
-        sim_res.smooth_steer.abs(),
-        sim_res.turret_slew_rate,
         engine_vol,
     );
 }
@@ -1156,7 +1011,6 @@ fn sync_tank_visuals(
             Without<WheelVisual>,
             Without<TrackLinkVisual>,
             Without<SprocketVisual>,
-            Without<WhipAntenna>,
         ),
     >,
     mut turret_q: Query<
@@ -1168,7 +1022,6 @@ fn sync_tank_visuals(
             Without<WheelVisual>,
             Without<TrackLinkVisual>,
             Without<SprocketVisual>,
-            Without<WhipAntenna>,
         ),
     >,
     mut barrel_q: Query<
@@ -1180,7 +1033,6 @@ fn sync_tank_visuals(
             Without<WheelVisual>,
             Without<TrackLinkVisual>,
             Without<SprocketVisual>,
-            Without<WhipAntenna>,
         ),
     >,
     mut wheel_q: Query<
@@ -1191,7 +1043,6 @@ fn sync_tank_visuals(
             Without<BarrelVisual>,
             Without<TrackLinkVisual>,
             Without<SprocketVisual>,
-            Without<WhipAntenna>,
         ),
     >,
     mut track_q: Query<
@@ -1202,7 +1053,6 @@ fn sync_tank_visuals(
             Without<BarrelVisual>,
             Without<WheelVisual>,
             Without<SprocketVisual>,
-            Without<WhipAntenna>,
         ),
     >,
     mut sprocket_q: Query<
@@ -1213,18 +1063,6 @@ fn sync_tank_visuals(
             Without<BarrelVisual>,
             Without<WheelVisual>,
             Without<TrackLinkVisual>,
-            Without<WhipAntenna>,
-        ),
-    >,
-    mut antenna_q: Query<
-        (&WhipAntenna, &mut Transform),
-        (
-            Without<HullVisual>,
-            Without<TurretVisual>,
-            Without<BarrelVisual>,
-            Without<WheelVisual>,
-            Without<TrackLinkVisual>,
-            Without<SprocketVisual>,
         ),
     >,
 ) {
@@ -1268,10 +1106,10 @@ fn sync_tank_visuals(
         }
     }
 
-    // Update all 108 articulated track shoe links & rotating sprockets/idlers
-    // (cast queries to match update_articulated_tracks signature via local loop)
+    // Update articulated track shoe links & rotating sprockets/idlers
     let mut track_links_q = track_q.transmute_lens::<(&TrackLinkVisual, &mut Transform)>();
-    let mut sprockets_q = sprocket_q.transmute_lens_filtered::<(&SprocketVisual, &mut Transform), Without<TrackLinkVisual>>();
+    let mut sprockets_q = sprocket_q
+        .transmute_lens_filtered::<(&SprocketVisual, &mut Transform), Without<TrackLinkVisual>>();
     update_articulated_tracks(
         sim,
         vis_hull_pos,
@@ -1279,20 +1117,6 @@ fn sync_tank_visuals(
         &mut track_links_q.query(),
         &mut sprockets_q.query(),
     );
-
-    // Subtle realistic flexible whip antenna sway from speed, throttle, and vibration
-    let t = time.elapsed_secs();
-    let speed_factor = (sim.telemetry().speed_kmh / 50.0).clamp(-1.0, 1.0);
-    let pitch_sway = speed_factor * 0.14
-        + sim_res.smooth_throttle * 0.08
-        + (t * 4.8).sin() * (0.02 + speed_factor.abs() * 0.04);
-    let roll_sway =
-        sim_res.smooth_steer * 0.10 + (t * 3.9).cos() * (0.015 + speed_factor.abs() * 0.03);
-    for (ant, mut tf) in &mut antenna_q {
-        tf.rotation = ant.base_rot
-            * Quat::from_rotation_x(pitch_sway)
-            * Quat::from_rotation_z(roll_sway);
-    }
 }
 
 fn sync_projectiles_and_effects(
@@ -1500,7 +1324,7 @@ fn ui_system(
                         ui.separator();
 
                         let d = &mut builder.draft;
-                        ui.collapsing("Hull & Mass", |ui| {
+                        ui.collapsing("1. Hull & Armor Shape", |ui| {
                             changed_3d |= ui
                                 .add(egui::Slider::new(&mut d.mass_tons, 10.0..=100.0).text("Mass (t)"))
                                 .changed();
@@ -1513,9 +1337,78 @@ fn ui_system(
                             changed_3d |= ui
                                 .add(egui::Slider::new(&mut d.hull_height, 0.8..=1.8).text("Height (m)"))
                                 .changed();
+                            ui.separator();
+                            changed_3d |= ui
+                                .add(
+                                    egui::Slider::new(&mut d.hull_shape.front_upper_slope, 0.04..=0.45)
+                                        .text("Upper Glacis Slope"),
+                                )
+                                .changed();
+                            changed_3d |= ui
+                                .add(
+                                    egui::Slider::new(&mut d.hull_shape.front_lower_tuck, 0.02..=0.30)
+                                        .text("Lower Glacis Tuck"),
+                                )
+                                .changed();
+                            changed_3d |= ui
+                                .add(
+                                    egui::Slider::new(&mut d.hull_shape.front_nose_height, -0.40..=0.40)
+                                        .text("Nose Beak Height"),
+                                )
+                                .changed();
+                            changed_3d |= ui
+                                .add(
+                                    egui::Slider::new(&mut d.hull_shape.rear_slope_tuck, 0.0..=0.25)
+                                        .text("Rear Transom Slope"),
+                                )
+                                .changed();
+                            changed_3d |= ui
+                                .add(
+                                    egui::Slider::new(&mut d.hull_shape.rear_top_drop, 0.0..=0.40)
+                                        .text("Rear Deck Drop"),
+                                )
+                                .changed();
+                            changed_3d |= ui
+                                .add(
+                                    egui::Slider::new(&mut d.hull_shape.belly_width_ratio, 0.55..=1.0)
+                                        .text("Belly Width Ratio"),
+                                )
+                                .changed();
+                            changed_3d |= ui
+                                .checkbox(&mut d.hull_shape.side_skirts_enabled, "Ballistic Side Skirts")
+                                .changed();
+                            if d.hull_shape.side_skirts_enabled {
+                                changed_3d |= ui
+                                    .add(
+                                        egui::Slider::new(&mut d.hull_shape.side_skirt_height, 0.20..=0.65)
+                                            .text("Skirt Height"),
+                                    )
+                                    .changed();
+                                changed_3d |= ui
+                                    .add(
+                                        egui::Slider::new(&mut d.hull_shape.side_skirt_panels, 1..=8)
+                                            .text("Skirt Panels"),
+                                    )
+                                    .changed();
+                            }
                         });
 
-                        ui.collapsing("Engine & Mobility", |ui| {
+                        ui.collapsing("2. Engine & Mobility", |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label("Cylinders:");
+                                for cyl in [4_u8, 6, 8, 10, 12, 16] {
+                                    if ui
+                                        .selectable_label(
+                                            d.engine_cylinders == cyl,
+                                            format!("V{}", cyl),
+                                        )
+                                        .clicked()
+                                    {
+                                        d.engine_cylinders = cyl;
+                                        changed_3d = true;
+                                    }
+                                }
+                            });
                             changed_3d |= ui
                                 .add(
                                     egui::Slider::new(&mut d.engine_power_hp, 300.0..=2500.0)
@@ -1535,28 +1428,35 @@ fn ui_system(
                                 )
                                 .changed();
                             ui.label(format!(
-                                "Power-to-weight: {:.1} hp/t",
-                                d.power_to_weight_hp_per_ton()
+                                "Power-to-weight: {:.1} hp/t  |  {} cyl",
+                                d.power_to_weight_hp_per_ton(),
+                                d.engine_cylinders
                             ));
                         });
 
-                        ui.collapsing("Running Gear", |ui| {
+                        ui.collapsing("3. Running Gear & Tracks", |ui| {
                             changed_3d |= ui
                                 .add(
                                     egui::Slider::new(&mut d.wheels_per_side, 4..=8)
-                                        .text("Wheels / side"),
+                                        .text("Roadwheels / side"),
                                 )
                                 .changed();
                             changed_3d |= ui
                                 .add(
                                     egui::Slider::new(&mut d.wheel_radius, 0.24..=0.48)
-                                        .text("Wheel radius (m)"),
+                                        .text("Wheel Radius (m)"),
+                                )
+                                .changed();
+                            changed_3d |= ui
+                                .add(
+                                    egui::Slider::new(&mut d.running_gear.wheel_span_ratio, 0.56..=0.80)
+                                        .text("Wheelbase Span"),
                                 )
                                 .changed();
                             changed_3d |= ui
                                 .add(
                                     egui::Slider::new(&mut d.suspension_travel, 0.28..=0.75)
-                                        .text("Travel (m)"),
+                                        .text("Suspension Travel (m)"),
                                 )
                                 .changed();
                             changed_3d |= ui
@@ -1570,25 +1470,87 @@ fn ui_system(
                                     egui::Slider::new(&mut d.damping_ratio, 0.3..=1.0).text("Damping"),
                                 )
                                 .changed();
+                            ui.separator();
+                            changed_3d |= ui
+                                .add(
+                                    egui::Slider::new(&mut d.running_gear.sprocket_radius_ratio, 0.72..=1.20)
+                                        .text("Sprocket Size"),
+                                )
+                                .changed();
+                            changed_3d |= ui
+                                .add(
+                                    egui::Slider::new(&mut d.running_gear.idler_radius_ratio, 0.68..=1.12)
+                                        .text("Idler Size"),
+                                )
+                                .changed();
+                            changed_3d |= ui
+                                .add(
+                                    egui::Slider::new(&mut d.running_gear.sprocket_teeth, 8..=18)
+                                        .text("Sprocket Teeth"),
+                                )
+                                .changed();
+                            changed_3d |= ui
+                                .add(
+                                    egui::Slider::new(&mut d.running_gear.return_rollers, 0..=5)
+                                        .text("Return Rollers"),
+                                )
+                                .changed();
+                            changed_3d |= ui
+                                .add(
+                                    egui::Slider::new(&mut d.running_gear.wheel_bolts, 0..=10)
+                                        .text("Hub Bolts"),
+                                )
+                                .changed();
+                            ui.separator();
+                            changed_3d |= ui
+                                .add(
+                                    egui::Slider::new(&mut d.track_width, 0.34..=0.85)
+                                        .text("Track Width (m)"),
+                                )
+                                .changed();
+                            changed_3d |= ui
+                                .add(
+                                    egui::Slider::new(&mut d.tracks.links_per_side, 38..=72)
+                                        .text("Track Links / side"),
+                                )
+                                .changed();
+                            changed_3d |= ui
+                                .add(
+                                    egui::Slider::new(&mut d.tracks.shoe_thickness, 0.035..=0.09)
+                                        .text("Shoe Thickness (m)"),
+                                )
+                                .changed();
+                            changed_3d |= ui
+                                .add(
+                                    egui::Slider::new(&mut d.tracks.top_sag, 0.0..=0.06)
+                                        .text("Track Top Sag (m)"),
+                                )
+                                .changed();
                         });
 
-                        ui.collapsing("Turret & Gun", |ui| {
+                        ui.collapsing("4. Turret Shape", |ui| {
                             changed_3d |= ui
                                 .add(
                                     egui::Slider::new(&mut d.turret_length, 1.8..=4.5)
-                                        .text("Turret len (m)"),
+                                        .text("Length (m)"),
                                 )
                                 .changed();
                             changed_3d |= ui
                                 .add(
                                     egui::Slider::new(&mut d.turret_width, 1.4..=3.4)
-                                        .text("Turret width (m)"),
+                                        .text("Width (m)"),
                                 )
                                 .changed();
                             changed_3d |= ui
                                 .add(
-                                    egui::Slider::new(&mut d.turret_height, 0.45..=1.1)
-                                        .text("Turret h (m)"),
+                                    egui::Slider::new(&mut d.turret_height, 0.45..=1.15)
+                                        .text("Height (m)"),
+                                )
+                                .changed();
+                            changed_3d |= ui
+                                .add(
+                                    egui::Slider::new(&mut d.turret_offset_z, -1.6..=1.6)
+                                        .text("Ring Offset Z (m)"),
                                 )
                                 .changed();
                             changed_3d |= ui
@@ -1597,6 +1559,57 @@ fn ui_system(
                                         .text("Traverse (deg/s)"),
                                 )
                                 .changed();
+                            ui.separator();
+                            changed_3d |= ui
+                                .add(
+                                    egui::Slider::new(&mut d.turret_shape.front_width_ratio, 0.24..=0.92)
+                                        .text("Front Wedge Width"),
+                                )
+                                .changed();
+                            changed_3d |= ui
+                                .add(
+                                    egui::Slider::new(&mut d.turret_shape.rear_width_ratio, 0.38..=0.95)
+                                        .text("Rear Bustle Width"),
+                                )
+                                .changed();
+                            changed_3d |= ui
+                                .add(
+                                    egui::Slider::new(&mut d.turret_shape.cheek_z_ratio, -0.32..=0.18)
+                                        .text("Cheek Peak Z"),
+                                )
+                                .changed();
+                            changed_3d |= ui
+                                .add(
+                                    egui::Slider::new(&mut d.turret_shape.roof_taper, 0.68..=1.0)
+                                        .text("Roof Slope Taper"),
+                                )
+                                .changed();
+                            changed_3d |= ui
+                                .add(
+                                    egui::Slider::new(&mut d.turret_shape.mantlet_width_ratio, 0.20..=0.55)
+                                        .text("Mantlet Width"),
+                                )
+                                .changed();
+                            changed_3d |= ui
+                                .checkbox(&mut d.turret_shape.cupola_enabled, "Commander Cupola")
+                                .changed();
+                            if d.turret_shape.cupola_enabled {
+                                changed_3d |= ui
+                                    .add(
+                                        egui::Slider::new(&mut d.turret_shape.cupola_radius, 0.18..=0.42)
+                                            .text("Cupola Radius (m)"),
+                                    )
+                                    .changed();
+                                changed_3d |= ui
+                                    .add(
+                                        egui::Slider::new(&mut d.turret_shape.cupola_offset_x, -0.32..=0.32)
+                                            .text("Cupola Offset X"),
+                                    )
+                                    .changed();
+                            }
+                        });
+
+                        ui.collapsing("5. Gun & Barrel", |ui| {
                             changed_3d |= ui
                                 .add(
                                     egui::Slider::new(&mut d.gun_caliber_mm, 57.0..=155.0)
@@ -1606,7 +1619,7 @@ fn ui_system(
                             changed_3d |= ui
                                 .add(
                                     egui::Slider::new(&mut d.barrel_length, 2.5..=7.5)
-                                        .text("Barrel len (m)"),
+                                        .text("Barrel Len (m)"),
                                 )
                                 .changed();
                             changed_3d |= ui
@@ -1615,10 +1628,30 @@ fn ui_system(
                                         .text("Reload (s)"),
                                 )
                                 .changed();
+                            changed_3d |= ui
+                                .add(
+                                    egui::Slider::new(&mut d.gun_shape.barrel_taper, 0.58..=1.0)
+                                        .text("Barrel Taper"),
+                                )
+                                .changed();
+                            changed_3d |= ui
+                                .checkbox(&mut d.gun_shape.fume_extractor_enabled, "Bore Evacuator")
+                                .changed();
+                            if d.gun_shape.fume_extractor_enabled {
+                                changed_3d |= ui
+                                    .add(
+                                        egui::Slider::new(&mut d.gun_shape.fume_extractor_pos, 0.22..=0.78)
+                                            .text("Evacuator Pos"),
+                                    )
+                                    .changed();
+                            }
+                            changed_3d |= ui
+                                .checkbox(&mut d.gun_shape.muzzle_brake_enabled, "Muzzle Brake")
+                                .changed();
                         });
 
                         // Shell Designer with live cross-section cutaway diagram!
-                        egui::CollapsingHeader::new("Shell Designer (Cutaway)")
+                        egui::CollapsingHeader::new("6. Shell Designer (Cutaway)")
                             .default_open(true)
                             .show(ui, |ui| {
                                 d.shell.caliber_mm = d.gun_caliber_mm;
@@ -1768,21 +1801,26 @@ fn ui_system(
                         });
 
                         ui.separator();
-                        ui.collapsing("Save / Load Blueprints", |ui| {
-                            if ui.button("Save Current Blueprint").clicked() {
-                                let safe_name = sanitize_filename(&builder.draft.name);
-                                let path = blueprints_dir().join(format!("{}.json", safe_name));
-                                match builder.draft.save_to_file(&path) {
-                                    Ok(()) => {
-                                        builder.status_msg =
-                                            Some(format!("Saved {}.json", safe_name));
-                                        builder.saved_files = list_saved_blueprints();
-                                    }
-                                    Err(e) => {
-                                        builder.status_msg = Some(format!("Save error: {}", e));
+                        ui.collapsing("Save / Load Config JSON", |ui| {
+                            ui.horizontal(|ui| {
+                                if ui.button("Save JSON").clicked() {
+                                    let safe_name = sanitize_filename(&builder.draft.name);
+                                    let path = blueprints_dir().join(format!("{}.json", safe_name));
+                                    match builder.draft.save_to_file(&path) {
+                                        Ok(()) => {
+                                            builder.status_msg =
+                                                Some(format!("Saved blueprints/{}.json", safe_name));
+                                            builder.saved_files = list_saved_blueprints();
+                                        }
+                                        Err(e) => {
+                                            builder.status_msg = Some(format!("Save error: {}", e));
+                                        }
                                     }
                                 }
-                            }
+                                if ui.button("Refresh").clicked() {
+                                    builder.saved_files = list_saved_blueprints();
+                                }
+                            });
                             if let Some(msg) = &builder.status_msg {
                                 ui.small(msg);
                             }

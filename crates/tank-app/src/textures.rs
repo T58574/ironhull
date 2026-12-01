@@ -301,6 +301,7 @@ pub fn generate_track_pbr(images: &mut Assets<Image>) -> PbrTextureSet {
 }
 
 /// Generate an engine-deck radiator louver/grille PBR texture.
+#[allow(dead_code)]
 pub fn generate_grille_pbr(images: &mut Assets<Image>) -> PbrTextureSet {
     let size = 256_u32;
     let n = (size * size) as usize;
