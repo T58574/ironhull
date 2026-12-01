@@ -1348,7 +1348,8 @@ fn sync_projectiles_and_effects(
             if eff.velocity != Vec3::ZERO {
                 tf.translation += eff.velocity * dt;
                 if eff.drag > 0.0 {
-                    eff.velocity *= (1.0 - eff.drag * dt).max(0.0);
+                    let damp = (1.0 - eff.drag * dt).max(0.0);
+                    eff.velocity *= damp;
                 }
             }
             if eff.spin != Vec3::ZERO {

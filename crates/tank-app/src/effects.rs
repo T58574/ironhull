@@ -347,7 +347,7 @@ pub fn spawn_muzzle_blast_effects(
             color: Color::srgb(1.0, 0.78, 0.40),
             intensity: 2_800_000.0,
             range: 28.0,
-            shadows_enabled: false,
+            shadow_maps_enabled: false,
             ..default()
         },
         Transform::from_translation(muzzle_pos + muzzle_dir * 0.9),
@@ -460,7 +460,7 @@ pub fn spawn_impact_effects(
             color: Color::srgb(1.0, 0.65, 0.25),
             intensity: light_intensity,
             range: 22.0,
-            shadows_enabled: false,
+            shadow_maps_enabled: false,
             ..default()
         },
         Transform::from_translation(pos + norm * 0.4),

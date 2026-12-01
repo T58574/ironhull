@@ -111,7 +111,7 @@ pub fn generate_armor_pbr(images: &mut Assets<Image>, camo: CamoPattern) -> PbrT
                 }
                 CamoPattern::WinterWhite => {
                     // Worn chalky winter whitewash over olive drab base
-                    let mask = (c1 * 0.7 + wear_noise * 0.3);
+                    let mask = c1 * 0.7 + wear_noise * 0.3;
                     if mask < 0.36 {
                         [58.0, 68.0, 50.0] // exposed olive paint
                     } else if mask < 0.48 {
@@ -144,7 +144,7 @@ pub fn generate_armor_pbr(images: &mut Assets<Image>, camo: CamoPattern) -> PbrT
             b -= streak_darken * 0.85 + seam_ao;
 
             // Bare rolled steel exposed where paint is chipped
-            let (roughness, metallic) = if is_chipped {
+            let (roughness, metallic): (f32, f32) = if is_chipped {
                 r = 108.0 + steel_pit * 28.0;
                 g = 112.0 + steel_pit * 28.0;
                 b = 116.0 + steel_pit * 28.0;
@@ -248,7 +248,7 @@ pub fn generate_track_pbr(images: &mut Assets<Image>) -> PbrTextureSet {
             let on_pad = pad_x > 0.14 && pad_x < 0.86 && pad_y > 0.18 && pad_y < 0.82;
             let on_grouser = pad_y < 0.12 || pad_y > 0.88;
 
-            let (r, g, b, rgh, met, h) = if on_pad {
+            let (r, g, b, rgh, met, h): (f32, f32, f32, f32, f32, f32) = if on_pad {
                 // Vulcanized dark rubber pad with subtle dust
                 let dust = (dirt - 0.55).max(0.0) * 65.0;
                 (
