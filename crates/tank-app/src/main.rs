@@ -1,7 +1,11 @@
 mod audio;
+mod effects;
+mod environment;
 mod settings;
 mod shell_view;
+mod tank_model;
 mod textures;
+mod tracks;
 
 use std::collections::HashMap;
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
@@ -9,6 +13,7 @@ use std::path::PathBuf;
 
 use bevy::audio::{AudioSink, AudioSource};
 use bevy::input::mouse::{AccumulatedMouseMotion, AccumulatedMouseScroll};
+use bevy::pbr::{DistanceFog, FogFalloff};
 use bevy::prelude::*;
 use bevy::window::{CursorGrabMode, CursorOptions};
 use bevy_egui::{EguiContexts, EguiPlugin, EguiPrimaryContextPass, egui};
@@ -18,18 +23,29 @@ use tank_core::{
 };
 
 use crate::audio::{
-    EngineAudioMarker, SoundBank, create_sound_bank, play_one_shot, spawn_engine_loop,
-    update_engine_audio,
+    EngineIdleAudio, EngineRoarAudio, SoundBank, TrackClatterAudio, TurretServoAudio,
+    create_sound_bank, play_one_shot, spawn_continuous_loops, update_continuous_audio,
 };
+use crate::effects::{
+    EffectAssets, FlashLightEffect, ProjectileVisual, TimedEffectVisual, spawn_impact_effects,
+    spawn_muzzle_blast_effects, spawn_projectile_visual,
+};
+use crate::environment::spawn_proving_ground_scenery;
 use crate::settings::{GameSettings, MenuAction, draw_settings_menu};
 use crate::shell_view::draw_shell_cutaway;
-use crate::textures::{
-    CamoPattern, generate_armor_texture, generate_concrete_texture, generate_ground_texture,
+use crate::tank_model::{
+    BarrelVisual, HullVisual, SprocketVisual, TankMaterials, TankVisualRoot, TurretVisual,
+    WheelVisual, WhipAntenna, spawn_detailed_tank,
 };
+use crate::textures::{
+    CamoPattern, generate_armor_pbr, generate_concrete_pbr, generate_grille_pbr,
+    generate_ground_pbr, generate_gunmetal_pbr, generate_target_pbr, generate_track_pbr,
+};
+use crate::tracks::{TrackLinkVisual, TrackMarkVisual, TrackMaterials, update_articulated_tracks};
 
 fn main() {
     App::new()
-        .insert_resource(ClearColor(Color::srgb(0.54, 0.66, 0.78)))
+        .insert_resource(ClearColor(Color::srgb(0.62, 0.72, 0.83)))
         .add_plugins(DefaultPlugins.set(WindowPlugin {
             primary_window: Some(Window {
                 title: "Tank Simulator — Proving Ground".into(),
@@ -65,6 +81,9 @@ struct SimResource {
     smooth_throttle: f32,
     smooth_steer: f32,
     dust_timer: f32,
+    exhaust_timer: f32,
+    track_mark_timer: f32,
+    turret_slew_rate: f32,
     last_report: Option<ShotReport>,
     hit_cam_timer: f32,
     hit_cam_elapsed: f32,
@@ -117,62 +136,10 @@ struct CameraRig {
 
 #[derive(Resource)]
 struct SharedAssets {
-    hull_mat: Handle<StandardMaterial>,
-    turret_mat: Handle<StandardMaterial>,
-    barrel_mat: Handle<StandardMaterial>,
-    wheel_mat: Handle<StandardMaterial>,
-    wheel_hub_mat: Handle<StandardMaterial>,
-    track_mat: Handle<StandardMaterial>,
-    tracer_mesh: Handle<Mesh>,
-    tracer_mat: Handle<StandardMaterial>,
-    muzzle_flash_mesh: Handle<Mesh>,
-    muzzle_flash_mat: Handle<StandardMaterial>,
-    smoke_mesh: Handle<Mesh>,
-    smoke_mat: Handle<StandardMaterial>,
-    dust_mat: Handle<StandardMaterial>,
-    impact_mesh: Handle<Mesh>,
-    impact_pen_mat: Handle<StandardMaterial>,
-    impact_ricochet_mat: Handle<StandardMaterial>,
-    impact_nonpen_mat: Handle<StandardMaterial>,
-    spall_mesh: Handle<Mesh>,
-    spall_mat: Handle<StandardMaterial>,
-}
-
-#[derive(Component)]
-struct TankVisualRoot;
-
-#[derive(Component)]
-struct HullVisual;
-
-#[derive(Component)]
-struct TurretVisual;
-
-#[derive(Component)]
-struct BarrelVisual;
-
-#[derive(Component)]
-struct WheelVisual {
-    index: usize,
-}
-
-#[derive(Component)]
-struct TrackSegmentVisual {
-    is_left: bool,
-    seg_index: usize,
-}
-
-#[derive(Component)]
-struct ProjectileVisual {
-    id: u64,
-}
-
-#[derive(Component)]
-struct TimedEffectVisual {
-    ttl: f32,
-    max_ttl: f32,
-    shrink: bool,
-    velocity: Vec3,
-    expand_rate: f32,
+    tank_mats: TankMaterials,
+    fx: EffectAssets,
+    track_mark_mesh: Handle<Mesh>,
+    track_mark_mat: Handle<StandardMaterial>,
 }
 
 #[derive(Component)]
@@ -190,161 +157,209 @@ fn setup_scene(
     let ground = ProvingGround::standard();
     let sim = TankSimulation::new(blueprint.clone(), ground.clone());
 
-    // Procedural sound bank + engine diesel loop
+    // 44.1 kHz multi-layer procedural audio bank + continuous V12 / track / turret loops
     let sound_bank = create_sound_bank(&mut audio_assets);
-    spawn_engine_loop(
-        &mut commands,
-        &sound_bank,
-        settings.master_volume * settings.engine_volume * 0.4,
-    );
+    spawn_continuous_loops(&mut commands, &sound_bank);
 
-    // Lighting
+    // Realistic afternoon sun + cool sky hemisphere ambient
     commands.insert_resource(GlobalAmbientLight {
-        color: Color::srgb(0.84, 0.88, 0.94),
-        brightness: 350.0,
+        color: Color::srgb(0.74, 0.82, 0.94),
+        brightness: 270.0,
         ..default()
     });
 
     commands.spawn((
         SunLightMarker,
         DirectionalLight {
-            illuminance: 22_000.0,
+            color: Color::srgb(1.0, 0.94, 0.85),
+            illuminance: 26_000.0,
             shadow_maps_enabled: settings.shadows_enabled,
             ..default()
         },
-        Transform::from_xyz(35.0, 55.0, 30.0).looking_at(Vec3::ZERO, Vec3::Y),
+        Transform::from_xyz(55.0, 38.0, 32.0).looking_at(Vec3::ZERO, Vec3::Y),
     ));
 
-    // Procedural PBR textures
-    let armor_tex = generate_armor_texture(&mut images, settings.camo);
-    let ground_tex = generate_ground_texture(&mut images);
-    let concrete_tex = generate_concrete_texture(&mut images);
+    // Full PBR procedural texture sets (albedo + tangent-space normal + metallic/roughness)
+    let armor_pbr = generate_armor_pbr(&mut images, settings.camo);
+    let gunmetal_pbr = generate_gunmetal_pbr(&mut images);
+    let track_pbr = generate_track_pbr(&mut images);
+    let grille_pbr = generate_grille_pbr(&mut images);
+    let ground_pbr = generate_ground_pbr(&mut images);
+    let concrete_pbr = generate_concrete_pbr(&mut images);
+    let target_rha_pbr = generate_target_pbr(&mut images, [118.0, 56.0, 48.0], false);
+    let target_comp_pbr = generate_target_pbr(&mut images, [126.0, 92.0, 52.0], false);
+    let target_era_pbr = generate_target_pbr(&mut images, [76.0, 82.0, 94.0], true);
 
-    let shared = SharedAssets {
-        hull_mat: materials.add(StandardMaterial {
+    let tank_mats = TankMaterials {
+        hull: materials.add(StandardMaterial {
             base_color: Color::WHITE,
-            base_color_texture: Some(armor_tex.clone()),
-            metallic: 0.28,
-            perceptual_roughness: 0.64,
+            base_color_texture: Some(armor_pbr.albedo.clone()),
+            normal_map_texture: Some(armor_pbr.normal.clone()),
+            metallic_roughness_texture: Some(armor_pbr.metallic_roughness.clone()),
+            metallic: 1.0,
+            perceptual_roughness: 1.0,
             ..default()
         }),
-        turret_mat: materials.add(StandardMaterial {
-            base_color: Color::srgb(0.94, 0.94, 0.94),
-            base_color_texture: Some(armor_tex),
-            metallic: 0.32,
-            perceptual_roughness: 0.60,
+        turret: materials.add(StandardMaterial {
+            base_color: Color::srgb(0.95, 0.95, 0.94),
+            base_color_texture: Some(armor_pbr.albedo),
+            normal_map_texture: Some(armor_pbr.normal),
+            metallic_roughness_texture: Some(armor_pbr.metallic_roughness),
+            metallic: 1.0,
+            perceptual_roughness: 1.0,
             ..default()
         }),
-        barrel_mat: materials.add(StandardMaterial {
-            base_color: Color::srgb(0.18, 0.20, 0.18),
-            metallic: 0.60,
-            perceptual_roughness: 0.42,
+        barrel: materials.add(StandardMaterial {
+            base_color: Color::WHITE,
+            base_color_texture: Some(gunmetal_pbr.albedo.clone()),
+            normal_map_texture: Some(gunmetal_pbr.normal.clone()),
+            metallic_roughness_texture: Some(gunmetal_pbr.metallic_roughness.clone()),
+            metallic: 1.0,
+            perceptual_roughness: 1.0,
             ..default()
         }),
-        wheel_mat: materials.add(StandardMaterial {
-            base_color: Color::srgb(0.12, 0.13, 0.14),
-            metallic: 0.18,
-            perceptual_roughness: 0.86,
+        dark_steel: materials.add(StandardMaterial {
+            base_color: Color::srgb(0.75, 0.76, 0.78),
+            base_color_texture: Some(gunmetal_pbr.albedo),
+            normal_map_texture: Some(gunmetal_pbr.normal),
+            metallic_roughness_texture: Some(gunmetal_pbr.metallic_roughness),
+            metallic: 1.0,
+            perceptual_roughness: 1.0,
             ..default()
         }),
-        wheel_hub_mat: materials.add(StandardMaterial {
-            base_color: Color::srgb(0.36, 0.40, 0.32),
-            metallic: 0.42,
-            perceptual_roughness: 0.50,
+        rubber: materials.add(StandardMaterial {
+            base_color: Color::srgb(0.08, 0.085, 0.09),
+            metallic: 0.04,
+            perceptual_roughness: 0.90,
             ..default()
         }),
-        track_mat: materials.add(StandardMaterial {
-            base_color: Color::srgb(0.09, 0.09, 0.10),
-            metallic: 0.48,
-            perceptual_roughness: 0.76,
+        wheel_hub: materials.add(StandardMaterial {
+            base_color: Color::srgb(0.28, 0.31, 0.24),
+            metallic: 0.45,
+            perceptual_roughness: 0.56,
             ..default()
         }),
-        tracer_mesh: meshes.add(Capsule3d::new(0.045, 1.05)),
-        tracer_mat: materials.add(StandardMaterial {
-            base_color: Color::srgb(1.0, 0.85, 0.45),
-            emissive: LinearRgba::new(15.0, 8.0, 1.8, 1.0),
+        grille: materials.add(StandardMaterial {
+            base_color: Color::WHITE,
+            base_color_texture: Some(grille_pbr.albedo),
+            normal_map_texture: Some(grille_pbr.normal),
+            metallic_roughness_texture: Some(grille_pbr.metallic_roughness),
+            metallic: 1.0,
+            perceptual_roughness: 1.0,
             ..default()
         }),
-        muzzle_flash_mesh: meshes.add(Sphere::new(0.42)),
-        muzzle_flash_mat: materials.add(StandardMaterial {
-            base_color: Color::srgb(1.0, 0.80, 0.35),
-            emissive: LinearRgba::new(20.0, 11.0, 2.5, 1.0),
+        optics_glass: materials.add(StandardMaterial {
+            base_color: Color::srgb(0.05, 0.14, 0.16),
+            metallic: 0.92,
+            perceptual_roughness: 0.08,
             ..default()
         }),
-        smoke_mesh: meshes.add(Sphere::new(0.35)),
-        smoke_mat: materials.add(StandardMaterial {
-            base_color: Color::srgba(0.68, 0.67, 0.64, 0.42),
-            alpha_mode: AlphaMode::Blend,
-            perceptual_roughness: 0.98,
+        headlight_glow: materials.add(StandardMaterial {
+            base_color: Color::srgb(1.0, 0.95, 0.78),
+            emissive: LinearRgba::new(3.2, 2.7, 1.6, 1.0),
             ..default()
         }),
-        dust_mat: materials.add(StandardMaterial {
-            base_color: Color::srgba(0.58, 0.54, 0.44, 0.34),
-            alpha_mode: AlphaMode::Blend,
-            perceptual_roughness: 0.98,
+        taillight_glow: materials.add(StandardMaterial {
+            base_color: Color::srgb(0.90, 0.15, 0.10),
+            emissive: LinearRgba::new(2.2, 0.25, 0.12, 1.0),
             ..default()
         }),
-        impact_mesh: meshes.add(Sphere::new(0.15)),
-        impact_pen_mat: materials.add(StandardMaterial {
-            base_color: Color::srgb(0.95, 0.32, 0.12),
-            emissive: LinearRgba::new(8.0, 2.2, 0.5, 1.0),
+        canvas_tarp: materials.add(StandardMaterial {
+            base_color: Color::srgb(0.26, 0.29, 0.21),
+            metallic: 0.0,
+            perceptual_roughness: 0.94,
             ..default()
         }),
-        impact_ricochet_mat: materials.add(StandardMaterial {
-            base_color: Color::srgb(0.95, 0.82, 0.30),
-            emissive: LinearRgba::new(7.0, 5.5, 1.0, 1.0),
-            ..default()
-        }),
-        impact_nonpen_mat: materials.add(StandardMaterial {
-            base_color: Color::srgb(0.55, 0.56, 0.58),
-            emissive: LinearRgba::new(1.2, 1.2, 1.3, 1.0),
-            ..default()
-        }),
-        spall_mesh: meshes.add(Cylinder::new(0.018, 1.0)),
-        spall_mat: materials.add(StandardMaterial {
-            base_color: Color::srgb(0.95, 0.45, 0.18),
-            emissive: LinearRgba::new(6.0, 2.2, 0.4, 1.0),
-            ..default()
-        }),
+        track: TrackMaterials {
+            shoe: materials.add(StandardMaterial {
+                base_color: Color::WHITE,
+                base_color_texture: Some(track_pbr.albedo),
+                normal_map_texture: Some(track_pbr.normal),
+                metallic_roughness_texture: Some(track_pbr.metallic_roughness),
+                metallic: 1.0,
+                perceptual_roughness: 1.0,
+                ..default()
+            }),
+            pin: materials.add(StandardMaterial {
+                base_color: Color::srgb(0.24, 0.23, 0.22),
+                metallic: 0.75,
+                perceptual_roughness: 0.48,
+                ..default()
+            }),
+        },
     };
 
-    // Proving ground PBR materials
+    let fx = EffectAssets::new(&mut meshes, &mut materials);
+    let track_mark_mesh = meshes.add(Cuboid::new(blueprint.track_width * 0.95, 0.015, 0.55));
+    let track_mark_mat = materials.add(StandardMaterial {
+        base_color: Color::srgba(0.16, 0.13, 0.09, 0.58),
+        alpha_mode: AlphaMode::Blend,
+        perceptual_roughness: 0.98,
+        ..default()
+    });
+
+    let shared = SharedAssets {
+        tank_mats,
+        fx,
+        track_mark_mesh,
+        track_mark_mat,
+    };
+
+    // Proving ground PBR materials with normal maps & realistic non-blinding concrete
     let ground_mat = materials.add(StandardMaterial {
         base_color: Color::WHITE,
-        base_color_texture: Some(ground_tex),
-        uv_transform: bevy::math::Affine2::from_scale(Vec2::splat(36.0)),
-        perceptual_roughness: 0.95,
+        base_color_texture: Some(ground_pbr.albedo),
+        normal_map_texture: Some(ground_pbr.normal),
+        metallic_roughness_texture: Some(ground_pbr.metallic_roughness),
+        uv_transform: bevy::math::Affine2::from_scale(Vec2::splat(32.0)),
+        metallic: 1.0,
+        perceptual_roughness: 1.0,
         ..default()
     });
     let ramp_mat = materials.add(StandardMaterial {
         base_color: Color::WHITE,
-        base_color_texture: Some(concrete_tex.clone()),
-        uv_transform: bevy::math::Affine2::from_scale(Vec2::splat(3.0)),
-        perceptual_roughness: 0.88,
+        base_color_texture: Some(concrete_pbr.albedo.clone()),
+        normal_map_texture: Some(concrete_pbr.normal.clone()),
+        metallic_roughness_texture: Some(concrete_pbr.metallic_roughness.clone()),
+        uv_transform: bevy::math::Affine2::from_scale(Vec2::splat(2.5)),
+        metallic: 1.0,
+        perceptual_roughness: 1.0,
         ..default()
     });
     let bump_mat = materials.add(StandardMaterial {
-        base_color: Color::srgb(0.82, 0.78, 0.70),
-        base_color_texture: Some(concrete_tex),
-        perceptual_roughness: 0.92,
+        base_color: Color::srgb(0.84, 0.80, 0.72),
+        base_color_texture: Some(concrete_pbr.albedo),
+        normal_map_texture: Some(concrete_pbr.normal),
+        metallic_roughness_texture: Some(concrete_pbr.metallic_roughness),
+        metallic: 1.0,
+        perceptual_roughness: 1.0,
         ..default()
     });
     let target_rha_mat = materials.add(StandardMaterial {
-        base_color: Color::srgb(0.56, 0.24, 0.20),
-        metallic: 0.58,
-        perceptual_roughness: 0.45,
+        base_color: Color::WHITE,
+        base_color_texture: Some(target_rha_pbr.albedo),
+        normal_map_texture: Some(target_rha_pbr.normal),
+        metallic_roughness_texture: Some(target_rha_pbr.metallic_roughness),
+        metallic: 1.0,
+        perceptual_roughness: 1.0,
         ..default()
     });
     let target_comp_mat = materials.add(StandardMaterial {
-        base_color: Color::srgb(0.58, 0.42, 0.22),
-        metallic: 0.52,
-        perceptual_roughness: 0.44,
+        base_color: Color::WHITE,
+        base_color_texture: Some(target_comp_pbr.albedo),
+        normal_map_texture: Some(target_comp_pbr.normal),
+        metallic_roughness_texture: Some(target_comp_pbr.metallic_roughness),
+        metallic: 1.0,
+        perceptual_roughness: 1.0,
         ..default()
     });
     let target_era_mat = materials.add(StandardMaterial {
-        base_color: Color::srgb(0.36, 0.34, 0.44),
-        metallic: 0.56,
-        perceptual_roughness: 0.42,
+        base_color: Color::WHITE,
+        base_color_texture: Some(target_era_pbr.albedo),
+        normal_map_texture: Some(target_era_pbr.normal),
+        metallic_roughness_texture: Some(target_era_pbr.metallic_roughness),
+        metallic: 1.0,
+        perceptual_roughness: 1.0,
         ..default()
     });
 
@@ -371,7 +386,10 @@ fn setup_scene(
         ));
     }
 
-    spawn_tank_visuals(&mut commands, &mut meshes, &shared, &sim);
+    // Proving ground range landmarks, target stands, berms, hills, and distant pines
+    spawn_proving_ground_scenery(&mut commands, &mut meshes, &mut materials, &ground);
+
+    spawn_detailed_tank(&mut commands, &mut meshes, &shared.tank_mats, &sim);
 
     let rig = CameraRig {
         raw_aim_yaw: 0.0,
@@ -394,6 +412,14 @@ fn setup_scene(
             fov: settings.fov_deg.to_radians(),
             ..default()
         }),
+        DistanceFog {
+            color: Color::srgba(0.66, 0.74, 0.82, 1.0),
+            falloff: FogFalloff::Linear {
+                start: 115.0,
+                end: 340.0,
+            },
+            ..default()
+        },
         Transform::from_xyz(0.0, 4.1, 8.2).looking_at(rig.focus, Vec3::Y),
     ));
 
@@ -415,6 +441,9 @@ fn setup_scene(
         smooth_throttle: 0.0,
         smooth_steer: 0.0,
         dust_timer: 0.0,
+        exhaust_timer: 0.0,
+        track_mark_timer: 0.0,
+        turret_slew_rate: 0.0,
         last_report: None,
         hit_cam_timer: 0.0,
         hit_cam_elapsed: 0.0,
@@ -518,174 +547,6 @@ fn handle_mode_and_settings(
     }
 }
 
-fn spawn_tank_visuals(
-    commands: &mut Commands,
-    meshes: &mut Assets<Mesh>,
-    shared: &SharedAssets,
-    sim: &TankSimulation,
-) {
-    let bp = &sim.blueprint;
-
-    let hull_mesh = meshes.add(Cuboid::new(bp.hull_width, bp.hull_height, bp.hull_length));
-    let glacis_mesh = meshes.add(Cuboid::new(
-        bp.hull_width * 0.92,
-        bp.hull_height * 0.45,
-        bp.hull_length * 0.22,
-    ));
-    let skirt_mesh = meshes.add(Cuboid::new(0.08, bp.hull_height * 0.38, bp.hull_length * 0.94));
-    let end_wheel_r = bp.wheel_radius * 0.85;
-    let end_wheel_mesh = meshes.add(Cylinder::new(end_wheel_r, bp.track_width * 0.95));
-    let track_x = bp.track_center_x();
-    let end_z = bp.hull_length * 0.45;
-    let end_y = -bp.hull_height * 0.28;
-
-    let (hull_pos, hull_rot) = sim.hull_pose();
-    commands
-        .spawn((
-            TankVisualRoot,
-            HullVisual,
-            Mesh3d(hull_mesh),
-            MeshMaterial3d(shared.hull_mat.clone()),
-            Transform {
-                translation: to_bevy_vec(hull_pos),
-                rotation: to_bevy_quat(hull_rot),
-                ..default()
-            },
-        ))
-        .with_children(|parent| {
-            parent.spawn((
-                Mesh3d(glacis_mesh),
-                MeshMaterial3d(shared.turret_mat.clone()),
-                Transform::from_xyz(0.0, bp.hull_height * 0.15, -bp.hull_length * 0.42)
-                    .with_rotation(Quat::from_rotation_x(0.45)),
-            ));
-            for side in [-1.0_f32, 1.0] {
-                parent.spawn((
-                    Mesh3d(skirt_mesh.clone()),
-                    MeshMaterial3d(shared.hull_mat.clone()),
-                    Transform::from_xyz(
-                        side * (bp.hull_width * 0.5 + 0.02),
-                        -bp.hull_height * 0.22,
-                        0.0,
-                    ),
-                ));
-                for z_pos in [-end_z, end_z] {
-                    parent.spawn((
-                        Mesh3d(end_wheel_mesh.clone()),
-                        MeshMaterial3d(shared.wheel_hub_mat.clone()),
-                        Transform::from_xyz(side * track_x, end_y, z_pos)
-                            .with_rotation(Quat::from_rotation_z(FRAC_PI_2)),
-                    ));
-                }
-            }
-        });
-
-    let (turret_pos, turret_rot) = sim.turret_pose();
-    let turret_mesh = meshes.add(Cuboid::new(
-        bp.turret_width,
-        bp.turret_height,
-        bp.turret_length,
-    ));
-    let cupola_mesh = meshes.add(Cylinder::new(0.32, 0.20));
-    commands
-        .spawn((
-            TankVisualRoot,
-            TurretVisual,
-            Mesh3d(turret_mesh),
-            MeshMaterial3d(shared.turret_mat.clone()),
-            Transform {
-                translation: to_bevy_vec(turret_pos),
-                rotation: to_bevy_quat(turret_rot),
-                ..default()
-            },
-        ))
-        .with_children(|parent| {
-            parent.spawn((
-                Mesh3d(cupola_mesh),
-                MeshMaterial3d(shared.hull_mat.clone()),
-                Transform::from_xyz(
-                    bp.turret_width * 0.22,
-                    bp.turret_height * 0.5 + 0.08,
-                    bp.turret_length * 0.15,
-                ),
-            ));
-        });
-
-    let (pivot_pos, gun_rot) = sim.gun_pivot_pose();
-    let barrel_radius = (bp.gun_caliber_mm / 1000.0 * 0.65).clamp(0.045, 0.14);
-    let barrel_mesh = meshes.add(Cylinder::new(barrel_radius, bp.barrel_length));
-    let fume_extractor_mesh =
-        meshes.add(Cylinder::new(barrel_radius * 1.45, bp.barrel_length * 0.16));
-    commands
-        .spawn((
-            TankVisualRoot,
-            BarrelVisual,
-            Transform {
-                translation: to_bevy_vec(pivot_pos),
-                rotation: to_bevy_quat(gun_rot),
-                ..default()
-            },
-            Visibility::default(),
-        ))
-        .with_children(|parent| {
-            parent.spawn((
-                Mesh3d(barrel_mesh),
-                MeshMaterial3d(shared.barrel_mat.clone()),
-                Transform::from_xyz(0.0, 0.0, -bp.barrel_length * 0.5)
-                    .with_rotation(Quat::from_rotation_x(FRAC_PI_2)),
-            ));
-            parent.spawn((
-                Mesh3d(fume_extractor_mesh),
-                MeshMaterial3d(shared.turret_mat.clone()),
-                Transform::from_xyz(0.0, 0.0, -bp.barrel_length * 0.45)
-                    .with_rotation(Quat::from_rotation_x(FRAC_PI_2)),
-            ));
-        });
-
-    let wheel_mesh = meshes.add(Cylinder::new(bp.wheel_radius, bp.track_width * 0.88));
-    let hub_bar_mesh = meshes.add(Cuboid::new(
-        bp.track_width * 0.92,
-        bp.wheel_radius * 1.25,
-        bp.wheel_radius * 0.22,
-    ));
-
-    for (i, w) in sim.wheels.iter().enumerate() {
-        commands
-            .spawn((
-                TankVisualRoot,
-                WheelVisual { index: i },
-                Transform::from_translation(to_bevy_vec(w.world_center)),
-                Visibility::default(),
-            ))
-            .with_children(|parent| {
-                parent.spawn((
-                    Mesh3d(wheel_mesh.clone()),
-                    MeshMaterial3d(shared.wheel_mat.clone()),
-                    Transform::from_rotation(Quat::from_rotation_z(FRAC_PI_2)),
-                ));
-                parent.spawn((
-                    Mesh3d(hub_bar_mesh.clone()),
-                    MeshMaterial3d(shared.wheel_hub_mat.clone()),
-                    Transform::default(),
-                ));
-            });
-    }
-
-    let seg_mesh = meshes.add(Cuboid::new(bp.track_width, 0.07, 1.0));
-    let segments_per_side = bp.wheels_per_side + 2;
-    for is_left in [true, false] {
-        for seg_index in 0..segments_per_side {
-            commands.spawn((
-                TankVisualRoot,
-                TrackSegmentVisual { is_left, seg_index },
-                Mesh3d(seg_mesh.clone()),
-                MeshMaterial3d(shared.track_mat.clone()),
-                Transform::default(),
-            ));
-        }
-    }
-}
-
 fn handle_rebuild_requests(
     mut commands: Commands,
     mut meshes: ResMut<Assets<Mesh>>,
@@ -718,7 +579,7 @@ fn handle_rebuild_requests(
         }
     }
     builder.draft = sim_res.sim.blueprint.clone();
-    spawn_tank_visuals(&mut commands, &mut meshes, &shared, &sim_res.sim);
+    spawn_detailed_tank(&mut commands, &mut meshes, &shared.tank_mats, &sim_res.sim);
 }
 
 fn update_camera_and_aim(
@@ -979,138 +840,75 @@ fn step_simulation(
     let gun_vol = settings.master_volume * settings.gun_volume;
     let mut steps = 0;
     let mut fire_pending = input.fire;
+    let prev_turret_yaw = sim_res.sim.turret_yaw_rad;
+    let mut total_step_dt = 0.0_f32;
     while sim_res.accumulator >= FIXED_DT && steps < 6 {
         let mut step_input = input;
         step_input.fire = fire_pending;
         fire_pending = false;
 
         let shots_before = sim_res.sim.projectiles.len();
+        let reload_before = sim_res.sim.reload_timer_s;
         sim_res.sim.step(step_input);
+        total_step_dt += FIXED_DT;
+
+        // Play breech-lock ready clunk when reload finishes
+        if reload_before > 0.01 && sim_res.sim.reload_timer_s <= 0.01 {
+            play_one_shot(&mut commands, sound_bank.reload_ready.clone(), gun_vol * 0.72);
+        }
+
         if sim_res.sim.projectiles.len() > shots_before {
             sim_res.shots_fired += 1;
             let (muzzle_pos, muzzle_dir) = sim_res.sim.muzzle_pose();
             let mp = to_bevy_vec(muzzle_pos);
             let md = to_bevy_vec(muzzle_dir);
+            let shell_type = sim_res.sim.blueprint.shell.shell_type;
 
             // Cannon audio boom
             play_one_shot(&mut commands, sound_bank.cannon_fire.clone(), gun_vol);
 
-            // Muzzle flash
-            commands.spawn((
-                TimedEffectVisual {
-                    ttl: 0.07,
-                    max_ttl: 0.07,
-                    shrink: true,
-                    velocity: Vec3::ZERO,
-                    expand_rate: 0.0,
-                },
-                Mesh3d(shared.muzzle_flash_mesh.clone()),
-                MeshMaterial3d(shared.muzzle_flash_mat.clone()),
-                Transform::from_translation(mp),
-            ));
-
-            // Expanding muzzle blast smoke cloud
-            if settings.smoke_effects {
-                let side = md.cross(Vec3::Y).normalize_or(Vec3::X);
-                for i in 0..6 {
-                    let spread = (i as f32 - 2.5) * 0.55;
-                    let vel = md * (3.5 + (i % 3) as f32 * 1.4)
-                        + side * spread * 1.6
-                        + Vec3::Y * (0.6 + (i % 2) as f32 * 0.5);
-                    commands.spawn((
-                        TimedEffectVisual {
-                            ttl: 1.4,
-                            max_ttl: 1.4,
-                            shrink: false,
-                            velocity: vel,
-                            expand_rate: 2.4,
-                        },
-                        Mesh3d(shared.smoke_mesh.clone()),
-                        MeshMaterial3d(shared.smoke_mat.clone()),
-                        Transform::from_translation(mp + md * 0.35),
-                    ));
-                }
-            }
+            // Multi-layered muzzle flash, PointLight, sabot petals, smoke, and ground dust shockwave
+            spawn_muzzle_blast_effects(
+                &mut commands,
+                &shared.fx,
+                mp,
+                md,
+                shell_type,
+                settings.smoke_effects,
+            );
         }
 
         let reports: Vec<ShotReport> = sim_res.sim.recent_reports.clone();
         for rep in reports {
+            let is_explosive = matches!(rep.shell_type, ShellType::He | ShellType::HeatFs);
             match rep.outcome {
                 PenetrationOutcome::Penetrated => {
                     sim_res.penetrations += 1;
-                    play_one_shot(&mut commands, sound_bank.hit_penetration.clone(), gun_vol * 0.8);
+                    let sfx = if is_explosive {
+                        sound_bank.hit_explosion.clone()
+                    } else {
+                        sound_bank.hit_penetration.clone()
+                    };
+                    play_one_shot(&mut commands, sfx, gun_vol * 0.85);
                 }
                 PenetrationOutcome::Ricochet => {
                     sim_res.ricochets += 1;
                     play_one_shot(&mut commands, sound_bank.hit_ricochet.clone(), gun_vol * 0.85);
                 }
                 PenetrationOutcome::NonPenetration => {
-                    play_one_shot(&mut commands, sound_bank.hit_penetration.clone(), gun_vol * 0.5);
+                    let sfx = if is_explosive {
+                        sound_bank.hit_explosion.clone()
+                    } else {
+                        sound_bank.hit_penetration.clone()
+                    };
+                    play_one_shot(&mut commands, sfx, gun_vol * 0.65);
                 }
-                PenetrationOutcome::TerrainHit => {}
-            }
-
-            let impact_mat = match rep.outcome {
-                PenetrationOutcome::Penetrated => shared.impact_pen_mat.clone(),
-                PenetrationOutcome::Ricochet => shared.impact_ricochet_mat.clone(),
-                PenetrationOutcome::NonPenetration | PenetrationOutcome::TerrainHit => {
-                    shared.impact_nonpen_mat.clone()
-                }
-            };
-            commands.spawn((
-                TimedEffectVisual {
-                    ttl: 3.0,
-                    max_ttl: 3.0,
-                    shrink: true,
-                    velocity: Vec3::ZERO,
-                    expand_rate: 0.0,
-                },
-                Mesh3d(shared.impact_mesh.clone()),
-                MeshMaterial3d(impact_mat),
-                Transform::from_translation(to_bevy_vec(rep.impact_pos)),
-            ));
-
-            if settings.smoke_effects {
-                commands.spawn((
-                    TimedEffectVisual {
-                        ttl: 1.6,
-                        max_ttl: 1.6,
-                        shrink: false,
-                        velocity: to_bevy_vec(rep.impact_normal) * 1.6 + Vec3::Y * 1.1,
-                        expand_rate: 2.2,
-                    },
-                    Mesh3d(shared.smoke_mesh.clone()),
-                    MeshMaterial3d(shared.dust_mat.clone()),
-                    Transform::from_translation(to_bevy_vec(rep.impact_pos)),
-                ));
-            }
-
-            for (start, end) in &rep.spall_rays {
-                let s = to_bevy_vec(*start);
-                let e = to_bevy_vec(*end);
-                let delta = e - s;
-                let len = delta.length();
-                if len > 0.05 {
-                    let mid = (s + e) * 0.5;
-                    let rot = Quat::from_rotation_arc(Vec3::Y, delta / len);
-                    commands.spawn((
-                        TimedEffectVisual {
-                            ttl: 3.5,
-                            max_ttl: 3.5,
-                            shrink: false,
-                            velocity: Vec3::ZERO,
-                            expand_rate: 0.0,
-                        },
-                        Mesh3d(shared.spall_mesh.clone()),
-                        MeshMaterial3d(shared.spall_mat.clone()),
-                        Transform {
-                            translation: mid,
-                            rotation: rot,
-                            scale: Vec3::new(1.0, len, 1.0),
-                        },
-                    ));
+                PenetrationOutcome::TerrainHit => {
+                    play_one_shot(&mut commands, sound_bank.hit_explosion.clone(), gun_vol * 0.65);
                 }
             }
+
+            spawn_impact_effects(&mut commands, &shared.fx, &rep, settings.smoke_effects);
 
             if rep.armor_label.is_some() {
                 sim_res.hit_cam_timer = 5.5;
@@ -1123,14 +921,53 @@ fn step_simulation(
         steps += 1;
     }
 
-    // Track dust kicks up behind rear wheels when moving fast
+    if total_step_dt > 0.0 {
+        let raw_slew = wrap_angle(sim_res.sim.turret_yaw_rad - prev_turret_yaw).abs() / total_step_dt;
+        sim_res.turret_slew_rate = sim_res.turret_slew_rate * 0.75 + raw_slew * 0.25;
+    }
+
+    // Track dust kicks up behind rear wheels + persistent ground track ruts when driving
+    let speed_kmh = sim_res.sim.telemetry().speed_kmh.abs();
+    let (hull_pos, hull_rot) = sim_res.sim.hull_pose();
+    if speed_kmh > 4.0 {
+        sim_res.track_mark_timer -= dt;
+        if sim_res.track_mark_timer <= 0.0 {
+            sim_res.track_mark_timer = (1.6 / speed_kmh.max(4.0)).clamp(0.06, 0.28);
+            let bp = &sim_res.sim.blueprint;
+            let grounded_left = sim_res.sim.wheels.iter().any(|w| w.is_left && w.grounded);
+            let grounded_right = sim_res.sim.wheels.iter().any(|w| !w.is_left && w.grounded);
+            for (side, grounded) in [(-1.0_f32, grounded_left), (1.0_f32, grounded_right)] {
+                if !grounded {
+                    continue;
+                }
+                let local = glam::Vec3::new(side * bp.track_center_x(), 0.0, bp.hull_length * 0.36);
+                let mut world = to_bevy_vec(hull_pos + hull_rot * local);
+                // Only stamp ground track marks on flat dirt (near y=0)
+                if world.y < 1.9 {
+                    world.y = 0.012;
+                    let fwd = to_bevy_quat(hull_rot) * Vec3::NEG_Z;
+                    let flat_fwd = Vec3::new(fwd.x, 0.0, fwd.z).normalize_or(Vec3::NEG_Z);
+                    let yaw_rot = Quat::from_rotation_arc(Vec3::NEG_Z, flat_fwd);
+                    commands.spawn((
+                        TrackMarkVisual { ttl: 16.0 },
+                        Mesh3d(shared.track_mark_mesh.clone()),
+                        MeshMaterial3d(shared.track_mark_mat.clone()),
+                        Transform {
+                            translation: world,
+                            rotation: yaw_rot,
+                            ..default()
+                        },
+                    ));
+                }
+            }
+        }
+    }
+
     if settings.smoke_effects {
-        let speed_kmh = sim_res.sim.telemetry().speed_kmh.abs();
         if speed_kmh > 8.0 {
             sim_res.dust_timer -= dt;
             if sim_res.dust_timer <= 0.0 {
-                sim_res.dust_timer = (0.28 - speed_kmh * 0.0025).clamp(0.08, 0.25);
-                let (hull_pos, hull_rot) = sim_res.sim.hull_pose();
+                sim_res.dust_timer = (0.24 - speed_kmh * 0.0022).clamp(0.06, 0.22);
                 let bp = &sim_res.sim.blueprint;
                 for side in [-1.0_f32, 1.0] {
                     let local = glam::Vec3::new(
@@ -1141,17 +978,52 @@ fn step_simulation(
                     let world = to_bevy_vec(hull_pos + hull_rot * local);
                     commands.spawn((
                         TimedEffectVisual {
-                            ttl: 0.9,
-                            max_ttl: 0.9,
+                            ttl: 1.05,
+                            max_ttl: 1.05,
                             shrink: false,
-                            velocity: Vec3::new(0.0, 0.9, 0.0),
-                            expand_rate: 1.6,
+                            velocity: Vec3::new(0.0, 0.95, 0.0),
+                            gravity: -0.15,
+                            drag: 1.8,
+                            spin: Vec3::ZERO,
+                            expand_rate: 1.7,
                         },
-                        Mesh3d(shared.smoke_mesh.clone()),
-                        MeshMaterial3d(shared.dust_mat.clone()),
-                        Transform::from_translation(world).with_scale(Vec3::splat(0.6)),
+                        Mesh3d(shared.fx.smoke_mesh.clone()),
+                        MeshMaterial3d(shared.fx.dust_mat.clone()),
+                        Transform::from_translation(world).with_scale(Vec3::splat(0.55)),
                     ));
                 }
+            }
+        }
+
+        // Subtle rear diesel exhaust smoke wisps proportional to throttle
+        sim_res.exhaust_timer -= dt;
+        if sim_res.exhaust_timer <= 0.0 {
+            let throttle = sim_res.smooth_throttle.abs();
+            sim_res.exhaust_timer = (0.42 - throttle * 0.28).clamp(0.11, 0.42);
+            let bp = &sim_res.sim.blueprint;
+            let rear_dir = to_bevy_quat(hull_rot) * Vec3::Z;
+            for side in [-1.0_f32, 1.0] {
+                let local = glam::Vec3::new(
+                    side * bp.hull_width * 0.28,
+                    bp.hull_height * 0.34,
+                    bp.hull_length * 0.52,
+                );
+                let world = to_bevy_vec(hull_pos + hull_rot * local);
+                commands.spawn((
+                    TimedEffectVisual {
+                        ttl: 0.85,
+                        max_ttl: 0.85,
+                        shrink: false,
+                        velocity: rear_dir * (1.2 + throttle * 2.4) + Vec3::Y * 0.75,
+                        gravity: -0.35,
+                        drag: 2.2,
+                        spin: Vec3::ZERO,
+                        expand_rate: 0.85 + throttle * 0.6,
+                    },
+                    Mesh3d(shared.fx.smoke_mesh.clone()),
+                    MeshMaterial3d(shared.fx.dark_smoke_mat.clone()),
+                    Transform::from_translation(world).with_scale(Vec3::splat(0.24)),
+                ));
             }
         }
     }
@@ -1172,35 +1044,81 @@ fn sync_audio_and_graphics(
     mut images: ResMut<Assets<Image>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut sun_q: Query<&mut DirectionalLight, With<SunLightMarker>>,
-    engine_q: Query<&mut AudioSink, With<EngineAudioMarker>>,
+    idle_q: Query<
+        &mut AudioSink,
+        (
+            With<EngineIdleAudio>,
+            Without<EngineRoarAudio>,
+            Without<TrackClatterAudio>,
+            Without<TurretServoAudio>,
+        ),
+    >,
+    roar_q: Query<
+        &mut AudioSink,
+        (
+            With<EngineRoarAudio>,
+            Without<EngineIdleAudio>,
+            Without<TrackClatterAudio>,
+            Without<TurretServoAudio>,
+        ),
+    >,
+    track_q: Query<
+        &mut AudioSink,
+        (
+            With<TrackClatterAudio>,
+            Without<EngineIdleAudio>,
+            Without<EngineRoarAudio>,
+            Without<TurretServoAudio>,
+        ),
+    >,
+    turret_q: Query<
+        &mut AudioSink,
+        (
+            With<TurretServoAudio>,
+            Without<EngineIdleAudio>,
+            Without<EngineRoarAudio>,
+            Without<TrackClatterAudio>,
+        ),
+    >,
 ) {
     // Update sun shadows toggle
     if let Ok(mut sun) = sun_q.single_mut() {
         sun.shadow_maps_enabled = settings.shadows_enabled;
     }
 
-    // Regenerate camo texture live when changed in Settings or Builder
+    // Regenerate full armor PBR set (albedo + normal + metallic/roughness) when camo changes
     if settings.camo_dirty {
         settings.camo_dirty = false;
-        let new_tex = generate_armor_texture(&mut images, settings.camo);
-        if let Some(mut m) = materials.get_mut(&shared.hull_mat) {
-            m.base_color_texture = Some(new_tex.clone());
+        let new_pbr = generate_armor_pbr(&mut images, settings.camo);
+        if let Some(mut m) = materials.get_mut(&shared.tank_mats.hull) {
+            m.base_color_texture = Some(new_pbr.albedo.clone());
+            m.normal_map_texture = Some(new_pbr.normal.clone());
+            m.metallic_roughness_texture = Some(new_pbr.metallic_roughness.clone());
         }
-        if let Some(mut m) = materials.get_mut(&shared.turret_mat) {
-            m.base_color_texture = Some(new_tex);
+        if let Some(mut m) = materials.get_mut(&shared.tank_mats.turret) {
+            m.base_color_texture = Some(new_pbr.albedo);
+            m.normal_map_texture = Some(new_pbr.normal);
+            m.metallic_roughness_texture = Some(new_pbr.metallic_roughness);
         }
     }
 
-    // Update diesel engine audio pitch & volume from live RPM
+    // Update 4-layer continuous audio (V12 idle, V12 roar/turbo, track clatter, turret servo)
     let engine_vol = if settings.menu_open {
         0.0
     } else {
         settings.master_volume * settings.engine_volume
     };
-    update_engine_audio(
-        engine_q,
+    let speed_kmh = sim_res.sim.telemetry().speed_kmh;
+    update_continuous_audio(
+        idle_q,
+        roar_q,
+        track_q,
+        turret_q,
         sim_res.sim.drivetrain.rpm,
         sim_res.smooth_throttle.abs(),
+        speed_kmh,
+        sim_res.smooth_steer.abs(),
+        sim_res.turret_slew_rate,
         engine_vol,
     );
 }
@@ -1236,7 +1154,9 @@ fn sync_tank_visuals(
             Without<TurretVisual>,
             Without<BarrelVisual>,
             Without<WheelVisual>,
-            Without<TrackSegmentVisual>,
+            Without<TrackLinkVisual>,
+            Without<SprocketVisual>,
+            Without<WhipAntenna>,
         ),
     >,
     mut turret_q: Query<
@@ -1246,7 +1166,9 @@ fn sync_tank_visuals(
             Without<HullVisual>,
             Without<BarrelVisual>,
             Without<WheelVisual>,
-            Without<TrackSegmentVisual>,
+            Without<TrackLinkVisual>,
+            Without<SprocketVisual>,
+            Without<WhipAntenna>,
         ),
     >,
     mut barrel_q: Query<
@@ -1256,7 +1178,9 @@ fn sync_tank_visuals(
             Without<HullVisual>,
             Without<TurretVisual>,
             Without<WheelVisual>,
-            Without<TrackSegmentVisual>,
+            Without<TrackLinkVisual>,
+            Without<SprocketVisual>,
+            Without<WhipAntenna>,
         ),
     >,
     mut wheel_q: Query<
@@ -1265,21 +1189,46 @@ fn sync_tank_visuals(
             Without<HullVisual>,
             Without<TurretVisual>,
             Without<BarrelVisual>,
-            Without<TrackSegmentVisual>,
+            Without<TrackLinkVisual>,
+            Without<SprocketVisual>,
+            Without<WhipAntenna>,
         ),
     >,
     mut track_q: Query<
-        (&TrackSegmentVisual, &mut Transform),
+        (&TrackLinkVisual, &mut Transform),
         (
             Without<HullVisual>,
             Without<TurretVisual>,
             Without<BarrelVisual>,
             Without<WheelVisual>,
+            Without<SprocketVisual>,
+            Without<WhipAntenna>,
+        ),
+    >,
+    mut sprocket_q: Query<
+        (&SprocketVisual, &mut Transform),
+        (
+            Without<HullVisual>,
+            Without<TurretVisual>,
+            Without<BarrelVisual>,
+            Without<WheelVisual>,
+            Without<TrackLinkVisual>,
+            Without<WhipAntenna>,
+        ),
+    >,
+    mut antenna_q: Query<
+        (&WhipAntenna, &mut Transform),
+        (
+            Without<HullVisual>,
+            Without<TurretVisual>,
+            Without<BarrelVisual>,
+            Without<WheelVisual>,
+            Without<TrackLinkVisual>,
+            Without<SprocketVisual>,
         ),
     >,
 ) {
     let sim = &sim_res.sim;
-    let bp = &sim.blueprint;
     let (hull_pos, hull_rot) = sim.hull_pose();
     let hull_pos_b = to_bevy_vec(hull_pos);
     let hull_rot_b = to_bevy_quat(hull_rot);
@@ -1288,9 +1237,13 @@ fn sync_tank_visuals(
     let dt = time.delta_secs().min(0.05);
     let smooth = (1.0 - (-28.0 * dt).exp()).clamp(0.0, 1.0);
 
+    let mut vis_hull_pos = hull_pos_b;
+    let mut vis_hull_rot = hull_rot_b;
     if let Ok(mut tf) = hull_q.single_mut() {
         tf.translation = tf.translation.lerp(hull_pos_b, smooth);
         tf.rotation = tf.rotation.slerp(hull_rot_b, smooth);
+        vis_hull_pos = tf.translation;
+        vis_hull_rot = tf.rotation;
     }
 
     let (turret_pos, turret_rot) = sim.turret_pose();
@@ -1311,54 +1264,34 @@ fn sync_tank_visuals(
     for (wheel_vis, mut tf) in &mut wheel_q {
         if let Some(w) = sim.wheels.get(wheel_vis.index) {
             tf.translation = tf.translation.lerp(to_bevy_vec(w.world_center), smooth);
-            tf.rotation = hull_rot_b * Quat::from_rotation_x(w.spin_angle);
+            tf.rotation = vis_hull_rot * Quat::from_rotation_x(w.spin_angle);
         }
     }
 
-    let track_x = bp.track_center_x();
-    let end_z = bp.hull_length * 0.45;
-    let end_y = -bp.hull_height * 0.28;
-    let end_r = bp.wheel_radius * 0.85;
-    let n = bp.wheels_per_side;
+    // Update all 108 articulated track shoe links & rotating sprockets/idlers
+    // (cast queries to match update_articulated_tracks signature via local loop)
+    let mut track_links_q = track_q.transmute_lens::<(&TrackLinkVisual, &mut Transform)>();
+    let mut sprockets_q = sprocket_q.transmute_lens_filtered::<(&SprocketVisual, &mut Transform), Without<TrackLinkVisual>>();
+    update_articulated_tracks(
+        sim,
+        vis_hull_pos,
+        vis_hull_rot,
+        &mut track_links_q.query(),
+        &mut sprockets_q.query(),
+    );
 
-    let build_side_points = |is_left: bool| -> Vec<Vec3> {
-        let x = if is_left { -track_x } else { track_x };
-        let mut pts = Vec::with_capacity(n + 2);
-        pts.push(hull_pos_b + hull_rot_b * Vec3::new(x, end_y - end_r * 0.4, -end_z - end_r * 0.4));
-        for idx in 0..n {
-            if let Some(w) = sim.wheels.iter().find(|w| w.is_left == is_left && w.index == idx) {
-                let bottom_local = w.local_center + glam::Vec3::new(0.0, -bp.wheel_radius, 0.0);
-                pts.push(hull_pos_b + hull_rot_b * to_bevy_vec(bottom_local));
-            }
-        }
-        pts.push(hull_pos_b + hull_rot_b * Vec3::new(x, end_y - end_r * 0.4, end_z + end_r * 0.4));
-        pts
-    };
-
-    let left_pts = build_side_points(true);
-    let right_pts = build_side_points(false);
-
-    for (seg, mut tf) in &mut track_q {
-        let pts = if seg.is_left { &left_pts } else { &right_pts };
-        let x = if seg.is_left { -track_x } else { track_x };
-        let (p0, p1) = if seg.seg_index < pts.len().saturating_sub(1) {
-            (pts[seg.seg_index], pts[seg.seg_index + 1])
-        } else {
-            let top_front = hull_pos_b + hull_rot_b * Vec3::new(x, end_y + end_r, -end_z);
-            let top_rear = hull_pos_b + hull_rot_b * Vec3::new(x, end_y + end_r, end_z);
-            (top_front, top_rear)
-        };
-
-        let delta = p1 - p0;
-        let len = delta.length().max(0.05);
-        let dir = delta / len;
-        let hull_right = hull_rot_b * Vec3::X;
-        let up = dir.cross(hull_right).normalize_or(hull_rot_b * Vec3::Y);
-        let rot = Mat3::from_cols(hull_right, up, dir);
-
-        tf.translation = (p0 + p1) * 0.5;
-        tf.rotation = Quat::from_mat3(&rot);
-        tf.scale = Vec3::new(1.0, 1.0, len + 0.04);
+    // Subtle realistic flexible whip antenna sway from speed, throttle, and vibration
+    let t = time.elapsed_secs();
+    let speed_factor = (sim.telemetry().speed_kmh / 50.0).clamp(-1.0, 1.0);
+    let pitch_sway = speed_factor * 0.14
+        + sim_res.smooth_throttle * 0.08
+        + (t * 4.8).sin() * (0.02 + speed_factor.abs() * 0.04);
+    let roll_sway =
+        sim_res.smooth_steer * 0.10 + (t * 3.9).cos() * (0.015 + speed_factor.abs() * 0.03);
+    for (ant, mut tf) in &mut antenna_q {
+        tf.rotation = ant.base_rot
+            * Quat::from_rotation_x(pitch_sway)
+            * Quat::from_rotation_z(roll_sway);
     }
 }
 
@@ -1368,7 +1301,12 @@ fn sync_projectiles_and_effects(
     sim_res: Res<SimResource>,
     shared: Res<SharedAssets>,
     mut proj_q: Query<(Entity, &ProjectileVisual, &mut Transform)>,
-    mut effect_q: Query<(Entity, &mut TimedEffectVisual, &mut Transform), Without<ProjectileVisual>>,
+    mut effect_q: Query<
+        (Entity, &mut TimedEffectVisual, &mut Transform),
+        (Without<ProjectileVisual>, Without<TrackMarkVisual>),
+    >,
+    mut light_q: Query<(Entity, &mut FlashLightEffect, &mut PointLight)>,
+    mut mark_q: Query<(Entity, &mut TrackMarkVisual), Without<ProjectileVisual>>,
 ) {
     let active: HashMap<u64, _> = sim_res.sim.projectiles.iter().map(|p| (p.id, p)).collect();
 
@@ -1387,16 +1325,14 @@ fn sync_projectiles_and_effects(
     for p in &sim_res.sim.projectiles {
         if !existing.contains_key(&p.id) {
             let dir = to_bevy_vec(p.velocity).normalize_or(Vec3::NEG_Z);
-            commands.spawn((
-                ProjectileVisual { id: p.id },
-                Mesh3d(shared.tracer_mesh.clone()),
-                MeshMaterial3d(shared.tracer_mat.clone()),
-                Transform {
-                    translation: to_bevy_vec(p.position),
-                    rotation: Quat::from_rotation_arc(Vec3::Y, dir),
-                    ..default()
-                },
-            ));
+            spawn_projectile_visual(
+                &mut commands,
+                &shared.fx,
+                p.id,
+                p.shell.shell_type,
+                to_bevy_vec(p.position),
+                dir,
+            );
         }
     }
 
@@ -1406,17 +1342,44 @@ fn sync_projectiles_and_effects(
         if eff.ttl <= 0.0 {
             commands.entity(entity).despawn();
         } else {
+            if eff.gravity != 0.0 {
+                eff.velocity.y -= eff.gravity * dt;
+            }
             if eff.velocity != Vec3::ZERO {
                 tf.translation += eff.velocity * dt;
-                eff.velocity *= (1.0 - 2.2 * dt).max(0.0);
+                if eff.drag > 0.0 {
+                    eff.velocity *= (1.0 - eff.drag * dt).max(0.0);
+                }
+            }
+            if eff.spin != Vec3::ZERO {
+                tf.rotate_x(eff.spin.x * dt);
+                tf.rotate_y(eff.spin.y * dt);
+                tf.rotate_z(eff.spin.z * dt);
             }
             if eff.expand_rate > 0.0 {
                 let s = tf.scale.x + eff.expand_rate * dt;
                 tf.scale = Vec3::splat(s);
             } else if eff.shrink {
-                let s = (eff.ttl / eff.max_ttl.max(0.01)).clamp(0.15, 1.0);
+                let s = (eff.ttl / eff.max_ttl.max(0.01)).clamp(0.12, 1.0);
                 tf.scale = Vec3::splat(s);
             }
+        }
+    }
+
+    for (entity, mut flash, mut light) in &mut light_q {
+        flash.ttl -= dt;
+        if flash.ttl <= 0.0 {
+            commands.entity(entity).despawn();
+        } else {
+            let t = (flash.ttl / flash.max_ttl.max(0.001)).clamp(0.0, 1.0);
+            light.intensity = flash.peak_intensity * t * t;
+        }
+    }
+
+    for (entity, mut mark) in &mut mark_q {
+        mark.ttl -= dt;
+        if mark.ttl <= 0.0 {
+            commands.entity(entity).despawn();
         }
     }
 }
@@ -2079,39 +2042,65 @@ fn draw_bottom_left_status(
         egui::Stroke::new(2.2, egui::Color32::from_rgba_unmultiplied(235, 240, 230, 240)),
     );
 
-    let text_x = center.x + r + 12.0;
-    let font = egui::FontId::monospace(12.5);
-    let col = egui::Color32::from_rgba_unmultiplied(235, 240, 235, 235);
+    let panel_left = center.x + r + 8.0;
+    let panel_rect = egui::Rect::from_min_max(
+        egui::pos2(panel_left, center.y - 44.0),
+        egui::pos2(panel_left + 158.0, center.y + 46.0),
+    );
+    painter.rect_filled(
+        panel_rect,
+        4.0,
+        egui::Color32::from_rgba_unmultiplied(16, 20, 24, 185),
+    );
+    painter.rect_stroke(
+        panel_rect,
+        4.0,
+        egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(120, 138, 145, 110)),
+        egui::StrokeKind::Middle,
+    );
+
+    let text_x = panel_left + 10.0;
+    let font = egui::FontId::monospace(12.0);
+    let col = egui::Color32::from_rgba_unmultiplied(235, 240, 235, 245);
     painter.text(
-        egui::pos2(text_x, center.y - 22.0),
+        egui::pos2(text_x, center.y - 28.0),
         egui::Align2::LEFT_CENTER,
         format!("GEAR  {}", tel.gear_label),
         font.clone(),
         col,
     );
     painter.text(
-        egui::pos2(text_x, center.y - 4.0),
+        egui::pos2(text_x, center.y - 11.0),
         egui::Align2::LEFT_CENTER,
         format!("RPM   {:.0}", tel.rpm),
         font.clone(),
         col,
     );
     painter.text(
-        egui::pos2(text_x, center.y + 14.0),
+        egui::pos2(text_x, center.y + 6.0),
         egui::Align2::LEFT_CENTER,
         format!("SPD   {:+.0} km/h", tel.speed_kmh),
         font.clone(),
         col,
     );
-    if let Some(dist) = sim_res.lrf_distance {
-        painter.text(
-            egui::pos2(text_x, center.y + 32.0),
-            egui::Align2::LEFT_CENTER,
-            format!("LRF   {:.0} m", dist),
-            font,
-            egui::Color32::from_rgba_unmultiplied(165, 225, 240, 235),
-        );
-    }
+    let lrf_str = match sim_res.lrf_distance {
+        Some(dist) => format!("LRF   {:.0} m", dist),
+        None => "LRF   ---- m".to_string(),
+    };
+    painter.text(
+        egui::pos2(text_x, center.y + 23.0),
+        egui::Align2::LEFT_CENTER,
+        lrf_str,
+        font.clone(),
+        egui::Color32::from_rgba_unmultiplied(150, 225, 245, 245),
+    );
+    painter.text(
+        egui::pos2(text_x, center.y + 37.0),
+        egui::Align2::LEFT_CENTER,
+        sim_res.sim.blueprint.shell.name.as_str(),
+        egui::FontId::monospace(10.0),
+        egui::Color32::from_rgba_unmultiplied(220, 195, 125, 235),
+    );
 }
 
 fn draw_xray_hit_camera(ctx: &egui::Context, rep: &ShotReport, elapsed: f32) {
